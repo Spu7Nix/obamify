@@ -50,6 +50,8 @@
         data-integrity="none" />
     <link data-trunk rel="copy-file" href="assets/github-mark-white.svg" data-target-path="assets"
         data-integrity="none" />
+    <link data-trunk rel="copy-file" href="assets/shirt.webp" data-target-path="assets"
+        data-integrity="none" />
     <link data-trunk rel="copy-file" href="worker.js" data-integrity="none" />
 
 
@@ -236,6 +238,37 @@
             font-size: small;
             opacity: 0.6;
         }
+
+        .shop-popup {
+            position: relative;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            color: white;
+            background-color: rgba(0, 0, 0, 1.0);
+            border-radius: 8px;
+            transition: all 0.2s ease;
+            text-decoration: none;
+            overflow: visible;
+            padding: 10px;
+            
+            font-family: Fira Code, monospace, sans-serif;
+        }
+
+        .shop-popup a {
+            color:rgba(135, 80, 203, 1.0)
+        }
+
+        .close-popup {
+            position: relative;
+            color:rgb(222, 54, 54);
+
+            top: 0px;
+            right: 3px;
+            transform: translateY(-20px);
+            cursor: pointer;
+            z-index: 1001;
+        }
     </style>
 </head>
 
@@ -263,10 +296,32 @@
             <img src="assets/pfp_transparent.png" alt="Spu7Nix" />
             <span class="icon-text">my website</span>
         </a>
+
+        <div class="shop-popup" id="shop-popup">
+            <p> I reopened the merch store for a limited time because many people asked :) will close it again soon! <a
+                    href="https://shop.obamify.com">shop.obamify.com</a></p>
+
+            <span class="close-popup" onclick="close_popup()"> <u>[x]</u> </span>
+        </div>
     </div>
+
+    
     <!--Register Service Worker. this will cache the wasm / js scripts for offline use (for PWA functionality). -->
     <!-- Force refresh (Ctrl + F5) to load the latest files instead of cached files  -->
     <script>
+        function close_popup() {
+            document.getElementById('shop-popup').outerHTML =
+            `<a href="https://shop.obamify.com" class="icon-link" target="_blank" rel="noopener noreferrer">
+            <img src="assets/shirt.webp" alt="obamify merch" />
+            <span class="icon-text">merch</span>
+            </a>`;
+
+            localStorage.setItem("closed_popup_timestamp", Date.now())
+        }
+
+        if (localStorage.getItem("closed_popup_timestamp") && (Date.now() - localStorage.getItem("closed_popup_timestamp")) < 1000 * 60 * 60 * 24) {
+            close_popup()
+        }
         // We disable caching during development so that we always view the latest version.
         if ('serviceWorker' in navigator && window.location.hash !== "#dev") {
             window.addEventListener('load', function () {
