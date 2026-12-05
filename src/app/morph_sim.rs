@@ -9,13 +9,32 @@ use crate::app::preset::UnprocessedPreset;
 
 // const DST_FORCE: f32 = 0.2;
 pub fn init_image(sidelen: u32, source: Preset) -> (u32, Vec<SeedPos>, Vec<SeedColor>, Sim) {
-    let imgpath = image::ImageBuffer::from_vec(
+    let mut imgpath = image::ImageBuffer::from_vec(
         source.inner.width,
         source.inner.height,
         source.inner.source_img,
     )
     .unwrap();
-    let assignments = source.assignments;
+    let mut assignments = source.assignments;
+
+    // Optional native profiling knob: lower the seed grid without changing the
+    // output texture resolution. Resample both colors and the motion mapping.
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Ok(seed_side) = std::env::var("OBAMIFY_SEED_SIDE") {
+        if let Ok(seed_side) = seed_side.parse::<u32>() {
+            let source_side = imgpath.width();
+            let seed_side = seed_side.clamp(1, source_side);
+            if seed_side < source_side {
+                assignments = resample_assignments(&assignments, source_side, seed_side);
+                imgpath = image::imageops::resize(
+                    &imgpath,
+                    seed_side,
+                    seed_side,
+                    image::imageops::FilterType::Triangle,
+                );
+            }
+        }
+    }
 
     let (seeds, colors, seeds_n) = init_colors(sidelen, imgpath);
     let mut sim = Sim::new(source.inner.name);
@@ -26,6 +45,51 @@ pub fn init_image(sidelen: u32, source: Preset) -> (u32, Vec<SeedPos>, Vec<SeedC
         cell.dst_force = 0.13;
     }
     (seeds_n as u32, seeds, colors, sim)
+}
+
+fn resample_assignments(assignments: &[usize], source_side: u32, target_side: u32) -> Vec<usize> {
+    let source_side_usize = source_side as usize;
+    let target_side_usize = target_side as usize;
+    let mut result = vec![usize::MAX; target_side_usize * target_side_usize];
+    let mut used = vec![false; result.len()];
+
+    // Sample the old permutation for each target cell, then map
+    // its source coordinate onto the reduced seed grid.
+    for y in 0..target_side_usize {
+        for x in 0..target_side_usize {
+            let old_x = (x * source_side_usize / target_side_usize).min(source_side_usize - 1);
+            let old_y = (y * source_side_usize / target_side_usize).min(source_side_usize - 1);
+            let old_dst = old_y * source_side_usize + old_x;
+            let Some(&old_src) = assignments.get(old_dst) else {
+                continue;
+            };
+            let src_x = old_src % source_side_usize;
+            let src_y = old_src / source_side_usize;
+            let new_x = (src_x * target_side_usize / source_side_usize).min(target_side_usize - 1);
+            let new_y = (src_y * target_side_usize / source_side_usize).min(target_side_usize - 1);
+            let new_src = new_y * target_side_usize + new_x;
+            let new_dst = y * target_side_usize + x;
+            if !used[new_src] {
+                result[new_dst] = new_src;
+                used[new_src] = true;
+            }
+        }
+    }
+
+    // Nearest-cell sampling can map multiple old seeds to one reduced seed.
+    // Fill any gaps so the result remains a complete permutation.
+    let mut unused = used
+        .iter()
+        .enumerate()
+        .filter_map(|(index, is_used)| (!is_used).then_some(index));
+    for slot in &mut result {
+        if *slot == usize::MAX {
+            *slot = unused
+                .next()
+                .expect("reduced assignment has enough unused cells");
+        }
+    }
+    result
 }
 
 #[cfg(not(target_arch = "wasm32"))]

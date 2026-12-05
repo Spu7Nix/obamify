@@ -1245,6 +1245,10 @@ impl App for ObamifyApp {
             profile_frame_start.elapsed(),
             profile_render_time,
             profile_motion_time,
+            self.size,
+            self.seed_count,
+            crate::app::jfa_pass_count(self.size.0.max(self.size.1)),
+            self.gui.animate,
         );
     }
 }

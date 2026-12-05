@@ -62,9 +62,30 @@ pub(crate) fn default_resolution() -> u32 {
     if std::env::var_os("WSL_DISTRO_NAME").is_some()
         || std::env::var_os("WSL_INTEROP").is_some()
     {
-        256
+        128
     } else {
         2048
+    }
+}
+
+pub(crate) fn jfa_pass_count(max_dim: u32) -> u32 {
+    let full_pass_count = if max_dim <= 1 {
+        0
+    } else {
+        u32::BITS - (max_dim - 1).leading_zeros()
+    };
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::env::var("OBAMIFY_JFA_PASSES")
+            .ok()
+            .and_then(|value| value.parse::<u32>().ok())
+            .unwrap_or(full_pass_count)
+            .min(full_pass_count)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        full_pass_count
     }
 }
 
@@ -102,7 +123,16 @@ impl RuntimeProfile {
         }
     }
 
-    fn record_frame(&mut self, frame_time: Duration, render_time: Duration, motion_time: Duration) {
+    fn record_frame(
+        &mut self,
+        frame_time: Duration,
+        render_time: Duration,
+        motion_time: Duration,
+        resolution: (u32, u32),
+        seed_count: u32,
+        jfa_passes: u32,
+        animating: bool,
+    ) {
         if !self.enabled {
             return;
         }
@@ -116,8 +146,14 @@ impl RuntimeProfile {
             let frames = self.frames.max(1) as f64;
             let avg_ms = |duration: Duration| duration.as_secs_f64() * 1000.0 / frames;
             log::info!(
-                "OBAMIFY_PROFILE fps={:.1} avg_frame_ms={:.1} avg_render_wait_ms={:.1} avg_motion_ms={:.1}",
+                "OBAMIFY_PROFILE fps={:.1} resolution={}x{} pixels={} seeds={} jfa_passes={} animating={} avg_frame_ms={:.1} avg_render_wait_ms={:.1} avg_motion_ms={:.1}",
                 self.frames as f64 / elapsed.as_secs_f64(),
+                resolution.0,
+                resolution.1,
+                u64::from(resolution.0) * u64::from(resolution.1),
+                seed_count,
+                jfa_passes,
+                animating,
                 avg_ms(self.frame_time),
                 avg_ms(self.render_time),
                 avg_ms(self.motion_time),
@@ -1449,10 +1485,12 @@ impl ObamifyApp {
             step <<= 1;
         }
         step >>= 1;
+        let pass_limit = jfa_pass_count(max_dim);
 
         let mut flip = false;
         let mut is_first_jfa_pass = true;
-        while step >= 1 {
+        let mut passes_run = 0;
+        while step >= 1 && passes_run < pass_limit {
             let pj = ParamsJfa {
                 width: self.size.0,
                 height: self.size.1,
@@ -1512,6 +1550,7 @@ impl ObamifyApp {
             is_first_jfa_pass = false;
             flip = !flip;
             step >>= 1;
+            passes_run += 1;
         }
 
         // if self.refined {
