@@ -3,7 +3,7 @@ use super::DRAWING_ALPHA;
 
 use super::GuiMode;
 use super::ObamifyApp;
-use crate::app::DEFAULT_RESOLUTION;
+use crate::app::default_resolution;
 use crate::app::calculate;
 use crate::app::calculate::ProgressMsg;
 use crate::app::calculate::util::CropScale;
@@ -37,6 +37,13 @@ struct GuiImageCache {
     overlap_preview: Option<egui::TextureHandle>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+struct PendingImagePicker {
+    title: &'static str,
+    path: String,
+    callback: Option<Box<dyn FnOnce(String, image::RgbImage, &mut ObamifyApp)>>,
+}
+
 pub(crate) struct GuiState {
     #[cfg(not(target_arch = "wasm32"))]
     pub last_mouse_pos: Option<(f32, f32)>,
@@ -52,7 +59,8 @@ pub(crate) struct GuiState {
     pub presets: Vec<Preset>,
     //pub current_settings: GenerationSettings,
     configuring_generation: Option<(SourceImg, GenerationSettings, GuiImageCache)>,
-    saved_config: Option<(SourceImg, GenerationSettings)>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pending_image_picker: Option<PendingImagePicker>,
     pub current_preset: usize,
     error_message: Option<String>,
 
@@ -80,7 +88,8 @@ impl GuiState {
             //currently_processing: None,
             //current_settings: GenerationSettings::default(),
             configuring_generation: None,
-            saved_config: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            pending_image_picker: None,
             current_preset,
             error_message: None,
             has_obamified_once,
@@ -144,6 +153,13 @@ impl App for ObamifyApp {
             return;
         };
 
+        #[cfg(not(target_arch = "wasm32"))]
+        let profile_frame_start = std::time::Instant::now();
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut profile_render_time = std::time::Duration::ZERO;
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut profile_motion_time = std::time::Duration::ZERO;
+
         let device = &rs.device;
         // Resize handling (match the egui "central panel" size)
         //let available = ctx.available_rect();
@@ -203,8 +219,25 @@ impl App for ObamifyApp {
                 },
             );
         } else {
+            #[cfg(not(target_arch = "wasm32"))]
+            let profile_render_start = self
+                .runtime_profile
+                .enabled
+                .then(std::time::Instant::now);
             self.run_gpu(rs);
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(start) = profile_render_start {
+                // Wait for this frame's GPU work so the timing includes execution,
+                // not only command submission. This happens only in profile mode.
+                let _ = device.poll(egui_wgpu::wgpu::PollType::Wait);
+                profile_render_time = start.elapsed();
+            }
 
+            #[cfg(not(target_arch = "wasm32"))]
+            let profile_motion_start = self
+                .runtime_profile
+                .enabled
+                .then(std::time::Instant::now);
             if self.gui.animate {
                 if self.gif_recorder.is_recording() {
                     if self.gif_recorder.no_inflight() {
@@ -251,6 +284,10 @@ impl App for ObamifyApp {
                     .write_buffer(&self.seed_buf, 0, bytemuck::cast_slice(&self.seeds));
                 // Update seed texture for WebGL compatibility
                 self.update_seed_texture_data(&rs.queue, &self.seeds);
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(start) = profile_motion_start {
+                profile_motion_time = start.elapsed();
             }
         }
 
@@ -496,31 +533,20 @@ impl App for ObamifyApp {
                                 };
 
                                 if button_response.clicked() {
-                                    // open file select
-                                    if let Some((ref img, ref settings)) = self.gui.saved_config {
-                                        self.gui.configuring_generation = Some((
-                                            img.clone(),
-                                            settings.clone_with_new_id(),
-                                            GuiImageCache::default(),
-                                        ));
-                                        #[cfg(target_arch = "wasm32")]
-                                        hide_icons();
-                                    } else {
-                                        prompt_image(
-                                            "choose image to obamify",
-                                            self,
-                                            |name: String, mut img: SourceImg, app: &mut ObamifyApp| {
-                                                img = ensure_reasonable_size(img);
-                                                app.gui.configuring_generation = Some((
-                                                    img,
-                                                    GenerationSettings::default(Uuid::new_v4(), name),
-                                                    GuiImageCache::default(),
-                                                ));
-                                                #[cfg(target_arch = "wasm32")]
-                                                hide_icons();
-                                            },
-                                        );
-                                    }
+                                    prompt_image(
+                                        "choose image to obamify",
+                                        self,
+                                        |name: String, mut img: SourceImg, app: &mut ObamifyApp| {
+                                            img = ensure_reasonable_size(img);
+                                            app.gui.configuring_generation = Some((
+                                                img,
+                                                GenerationSettings::default(Uuid::new_v4(), name),
+                                                GuiImageCache::default(),
+                                            ));
+                                            #[cfg(target_arch = "wasm32")]
+                                            hide_icons();
+                                        },
+                                    );
                                 }
                             });
                             ui.separator();
@@ -744,8 +770,6 @@ impl App for ObamifyApp {
                                         self.gui.configuring_generation.take()
                                     {
                                         self.gui.show_progress_modal(settings.id);
-                                        self.gui.saved_config =
-                                            Some((img.clone(), settings.clone()));
                                         //self.gui.currently_processing = Some(path.clone());
                                         //self.change_sim(device, path.clone(), false);
 
@@ -783,12 +807,22 @@ impl App for ObamifyApp {
                                                 let tx = self.progress_tx.clone();
                                                 let cancelled = self.gui.process_cancelled.clone();
                                                 move || {
+                                                    let profile = std::env::var_os("OBAMIFY_PROFILE").is_some();
+                                                    let algorithm = settings.algorithm;
+                                                    let resolution = settings.sidelen;
+                                                    let profile_started = std::time::Instant::now();
                                                     let result = calculate::process(
                                                         unprocessed,
                                                         settings,
                                                         &mut tx.clone(),
                                                         cancelled,
                                                     );
+                                                    if profile {
+                                                        log::info!(
+                                                            "OBAMIFY_PROFILE generation algorithm={algorithm:?} resolution={resolution} elapsed={:.2}s",
+                                                            profile_started.elapsed().as_secs_f64(),
+                                                        );
+                                                    }
                                                     if let Err(err) = result {
                                                         tx.send(ProgressMsg::Error(
                                                             err.to_string(),
@@ -828,7 +862,7 @@ impl App for ObamifyApp {
                                     self.preview_image = None;
                                     self.resize_textures(
                                         device,
-                                        (DEFAULT_RESOLUTION, DEFAULT_RESOLUTION),
+                                        (default_resolution(), default_resolution()),
                                         false,
                                     );
                                     //self.gui.presets = get_presets();
@@ -866,7 +900,7 @@ impl App for ObamifyApp {
                                     self.preview_image = None;
                                     self.resize_textures(
                                         device,
-                                        (DEFAULT_RESOLUTION, DEFAULT_RESOLUTION),
+                                        (default_resolution(), default_resolution()),
                                         false,
                                     );
                                     self.gui.hide_progress_modal();
@@ -898,7 +932,7 @@ impl App for ObamifyApp {
                                     self.preview_image = None;
                                     self.resize_textures(
                                         device,
-                                        (DEFAULT_RESOLUTION, DEFAULT_RESOLUTION),
+                                        (default_resolution(), default_resolution()),
                                         false,
                                     );
                                     self.gui.hide_progress_modal();
@@ -953,6 +987,51 @@ impl App for ObamifyApp {
                 },
             );
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(picker) = self.gui.pending_image_picker.as_mut() {
+            let mut action = 0;
+            Window::new(picker.title)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.label("Enter the image path (WSL paths usually start with /mnt/c/).");
+                    ui.text_edit_singleline(&mut picker.path);
+                    ui.horizontal(|ui| {
+                        if ui.button("load image").clicked() {
+                            action = 1;
+                        }
+                        if ui.button("cancel").clicked() {
+                            action = 2;
+                        }
+                    });
+                });
+
+            if action == 2 {
+                self.gui.pending_image_picker = None;
+            } else if action == 1 {
+                if let Some(mut picker) = self.gui.pending_image_picker.take() {
+                    let path = std::path::PathBuf::from(picker.path.trim());
+                    match image::open(&path) {
+                        Ok(img) => {
+                            let name = path
+                                .file_name()
+                                .map(|name| name.to_string_lossy().into_owned())
+                                .map(get_default_preset_name)
+                                .unwrap_or_else(|| "image".to_string());
+                            if let Some(callback) = picker.callback.take() {
+                                callback(name, img.to_rgb8(), self);
+                            }
+                        }
+                        Err(err) => self.gui.show_error(format!(
+                            "failed to load image '{}': {err}",
+                            path.display()
+                        )),
+                    }
+                }
+            }
+        }
+
         if let Some(err) = &self.gui.error_message {
             let mut close = false;
             Window::new("error")
@@ -1161,6 +1240,12 @@ impl App for ObamifyApp {
         // continuous repaint for animation
         ctx.request_repaint();
         self.frame_count += 1;
+        #[cfg(not(target_arch = "wasm32"))]
+        self.runtime_profile.record_frame(
+            profile_frame_start.elapsed(),
+            profile_render_time,
+            profile_motion_time,
+        );
     }
 }
 
@@ -1201,6 +1286,17 @@ fn prompt_image(
 
     #[cfg(not(target_arch = "wasm32"))]
     {
+        if std::env::var_os("WSL_DISTRO_NAME").is_some()
+            || std::env::var_os("WSL_INTEROP").is_some()
+        {
+            app.gui.pending_image_picker = Some(PendingImagePicker {
+                title,
+                path: String::new(),
+                callback: Some(Box::new(callback)),
+            });
+            return;
+        }
+
         if let Some(file) = rfd::FileDialog::new()
             .set_title(title)
             .add_filter("image files", &["png", "jpg", "jpeg", "webp"])

@@ -158,7 +158,9 @@ impl CellBody {
     }
 
     fn apply_dst_force(&mut self, pos: &SeedPos, sidelen: f32) {
-        let elapsed = self.age as f32 / 60.0;
+        // The motion is evaluated once per rendered frame. A shorter ramp makes
+        // the transformation visibly move sooner on slower software renderers.
+        let elapsed = self.age as f32 / 15.0;
         let factor = if self.dst_force == 0.0 {
             0.1
         } else {
@@ -224,6 +226,7 @@ impl CellBody {
 pub struct Sim {
     //elapsed_frames: u32,
     pub cells: Vec<CellBody>,
+    grid: Vec<Vec<usize>>,
     name: String,
     reversed: bool,
 }
@@ -232,6 +235,7 @@ impl Sim {
     pub fn new(name: String) -> Self {
         Self {
             cells: Vec::new(),
+            grid: Vec::new(),
             //elapsed_frames: 0,
             name,
             reversed: false,
@@ -260,7 +264,12 @@ impl Sim {
         let pixel_size = sidelen as f32 / grid_size;
         //dbg!(grid_size, pixel_size);
 
-        let mut grid = vec![vec![]; self.cells.len()];
+        if self.grid.len() != self.cells.len() {
+            self.grid.resize_with(self.cells.len(), Vec::new);
+        }
+        for bucket in &mut self.grid {
+            bucket.clear();
+        }
 
         for (i, p) in positions.iter().enumerate() {
             let x = p.xy[0] / pixel_size;
@@ -269,7 +278,7 @@ impl Sim {
             let index = (y.floor().clamp(0.0, grid_size - 1.0) * grid_size) as usize
                 + (x.floor().clamp(0.0, grid_size - 1.0) as usize);
             //
-            grid[index].push(i);
+            self.grid[index].push(i);
         }
 
         for (i, cell) in self.cells.iter_mut().enumerate() {
@@ -296,7 +305,7 @@ impl Sim {
                     let ncol = col + dx - 1;
                     let nrow = row + dy - 1;
                     let nindex = nrow * (grid_size as usize) + ncol;
-                    for other in grid[nindex].iter() {
+                    for other in self.grid[nindex].iter() {
                         if other == &i {
                             continue;
                         }

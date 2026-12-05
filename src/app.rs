@@ -13,6 +13,8 @@ use std::{
     num::NonZeroU64,
     sync::{Arc, RwLock},
 };
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::{Duration, Instant};
 
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::AtomicU32;
@@ -56,15 +58,77 @@ struct ParamsJfa {
     _pad: u32,
 }
 #[cfg(not(target_arch = "wasm32"))]
-const DEFAULT_RESOLUTION: u32 = 2048;
+pub(crate) fn default_resolution() -> u32 {
+    if std::env::var_os("WSL_DISTRO_NAME").is_some()
+        || std::env::var_os("WSL_INTEROP").is_some()
+    {
+        256
+    } else {
+        2048
+    }
+}
 
 #[cfg(target_arch = "wasm32")]
-const DEFAULT_RESOLUTION: u32 = 1024;
+pub(crate) fn default_resolution() -> u32 {
+    1024
+}
 
 pub enum GuiMode {
     Transform,
     #[cfg(not(target_arch = "wasm32"))]
     Draw,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct RuntimeProfile {
+    enabled: bool,
+    window_started: Instant,
+    frames: u64,
+    frame_time: Duration,
+    render_time: Duration,
+    motion_time: Duration,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl RuntimeProfile {
+    fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            window_started: Instant::now(),
+            frames: 0,
+            frame_time: Duration::ZERO,
+            render_time: Duration::ZERO,
+            motion_time: Duration::ZERO,
+        }
+    }
+
+    fn record_frame(&mut self, frame_time: Duration, render_time: Duration, motion_time: Duration) {
+        if !self.enabled {
+            return;
+        }
+        self.frames += 1;
+        self.frame_time += frame_time;
+        self.render_time += render_time;
+        self.motion_time += motion_time;
+
+        let elapsed = self.window_started.elapsed();
+        if elapsed >= Duration::from_secs(1) {
+            let frames = self.frames.max(1) as f64;
+            let avg_ms = |duration: Duration| duration.as_secs_f64() * 1000.0 / frames;
+            log::info!(
+                "OBAMIFY_PROFILE fps={:.1} avg_frame_ms={:.1} avg_render_wait_ms={:.1} avg_motion_ms={:.1}",
+                self.frames as f64 / elapsed.as_secs_f64(),
+                avg_ms(self.frame_time),
+                avg_ms(self.render_time),
+                avg_ms(self.motion_time),
+            );
+            self.window_started = Instant::now();
+            self.frames = 0;
+            self.frame_time = Duration::ZERO;
+            self.render_time = Duration::ZERO;
+            self.motion_time = Duration::ZERO;
+        }
+    }
 }
 
 use crate::app::{calculate::ProgressMsg, morph_sim::Sim, preset::UnprocessedPreset};
@@ -160,6 +224,8 @@ pub struct ObamifyApp {
     gui: gui::GuiState,
     #[cfg(not(target_arch = "wasm32"))]
     current_drawing_id: Arc<AtomicU32>,
+    #[cfg(not(target_arch = "wasm32"))]
+    runtime_profile: RuntimeProfile,
     current_filter_mode: wgpu::FilterMode,
 
     reverse: bool,
@@ -256,8 +322,22 @@ impl ObamifyApp {
             .as_ref()
             .expect("eframe must be built with the 'wgpu' feature and Renderer::Wgpu")
             .clone();
+        #[cfg(not(target_arch = "wasm32"))]
+        let profile_enabled = std::env::var_os("OBAMIFY_PROFILE").is_some();
+        #[cfg(not(target_arch = "wasm32"))]
+        if profile_enabled {
+            let info = rs.adapter.get_info();
+            log::info!(
+                "OBAMIFY_PROFILE adapter name='{}' backend={:?} device_type={:?} driver='{}' driver_info='{}'",
+                info.name,
+                info.backend,
+                info.device_type,
+                info.driver,
+                info.driver_info,
+            );
+        }
         let device = &rs.device;
-        let size = (DEFAULT_RESOLUTION, DEFAULT_RESOLUTION);
+        let size = (default_resolution(), default_resolution());
         egui_extras::install_image_loaders(&cc.egui_ctx);
 
         // get all folders in ../presets
@@ -802,6 +882,8 @@ impl ObamifyApp {
             frame_count: 0,
             #[cfg(not(target_arch = "wasm32"))]
             current_drawing_id: Arc::new(AtomicU32::new(0)),
+            #[cfg(not(target_arch = "wasm32"))]
+            runtime_profile: RuntimeProfile::new(profile_enabled),
             #[cfg(target_arch = "wasm32")]
             worker: None,
             #[cfg(target_arch = "wasm32")]
@@ -1548,7 +1630,11 @@ impl ObamifyApp {
     fn stop_recording_gif(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
         self.gif_recorder.stop();
         self.gui.animate = false;
-        self.resize_textures(device, (DEFAULT_RESOLUTION, DEFAULT_RESOLUTION), false);
+        self.resize_textures(
+            device,
+            (default_resolution(), default_resolution()),
+            false,
+        );
         self.reset_sim(device, queue);
     }
 
