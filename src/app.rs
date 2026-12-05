@@ -9,12 +9,12 @@ pub use crate::app::calculate::worker::worker_entry;
 
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::mpsc;
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::{Duration, Instant};
 use std::{
     num::NonZeroU64,
     sync::{Arc, RwLock},
 };
-#[cfg(not(target_arch = "wasm32"))]
-use std::time::{Duration, Instant};
 
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::AtomicU32;
@@ -22,6 +22,8 @@ use std::sync::atomic::AtomicU32;
 use bytemuck::{Pod, Zeroable};
 use eframe::CreationContext;
 use egui_wgpu::{self, wgpu};
+#[cfg(not(target_arch = "wasm32"))]
+use rayon::prelude::*;
 #[cfg(not(target_arch = "wasm32"))]
 use uuid::Uuid;
 use wgpu::util::DeviceExt;
@@ -59,13 +61,19 @@ struct ParamsJfa {
 }
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn default_resolution() -> u32 {
-    if std::env::var_os("WSL_DISTRO_NAME").is_some()
+    let default = if std::env::var_os("WSL_DISTRO_NAME").is_some()
         || std::env::var_os("WSL_INTEROP").is_some()
     {
         128
     } else {
         2048
-    }
+    };
+
+    std::env::var("OBAMIFY_RESOLUTION")
+        .ok()
+        .and_then(|value| value.parse::<u32>().ok())
+        .filter(|resolution| *resolution > 0)
+        .unwrap_or(default)
 }
 
 pub(crate) fn jfa_pass_count(max_dim: u32) -> u32 {
@@ -132,6 +140,7 @@ impl RuntimeProfile {
         seed_count: u32,
         jfa_passes: u32,
         animating: bool,
+        renderer: &str,
     ) {
         if !self.enabled {
             return;
@@ -146,7 +155,7 @@ impl RuntimeProfile {
             let frames = self.frames.max(1) as f64;
             let avg_ms = |duration: Duration| duration.as_secs_f64() * 1000.0 / frames;
             log::info!(
-                "OBAMIFY_PROFILE fps={:.1} resolution={}x{} pixels={} seeds={} jfa_passes={} animating={} avg_frame_ms={:.1} avg_render_wait_ms={:.1} avg_motion_ms={:.1}",
+                "OBAMIFY_PROFILE fps={:.1} resolution={}x{} pixels={} seeds={} jfa_passes={} animating={} renderer={} avg_frame_ms={:.1} avg_render_ms={:.1} avg_motion_ms={:.1}",
                 self.frames as f64 / elapsed.as_secs_f64(),
                 resolution.0,
                 resolution.1,
@@ -154,6 +163,7 @@ impl RuntimeProfile {
                 seed_count,
                 jfa_passes,
                 animating,
+                renderer,
                 avg_ms(self.frame_time),
                 avg_ms(self.render_time),
                 avg_ms(self.motion_time),
@@ -213,6 +223,7 @@ pub struct ObamifyApp {
     color_buf: wgpu::Buffer,
     params_common_buf: wgpu::Buffer,
     params_jfa_buf: wgpu::Buffer,
+    jfa_param_staging: Vec<wgpu::Buffer>,
 
     // Textures & views
     seed_tex: wgpu::Texture, // Seed positions as texture (WebGL compatible)
@@ -251,6 +262,7 @@ pub struct ObamifyApp {
     jfa_bg_a_to_b: wgpu::BindGroup,
     jfa_bg_b_to_a: wgpu::BindGroup,
     shade_bg: wgpu::BindGroup,
+    shade_bg_b: wgpu::BindGroup,
     preview_image: Option<image::ImageBuffer<image::Rgb<u8>, Vec<u8>>>,
     #[cfg(not(target_arch = "wasm32"))]
     stroke_count: u32,
@@ -262,6 +274,14 @@ pub struct ObamifyApp {
     current_drawing_id: Arc<AtomicU32>,
     #[cfg(not(target_arch = "wasm32"))]
     runtime_profile: RuntimeProfile,
+    #[cfg(not(target_arch = "wasm32"))]
+    use_cpu_renderer: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    cpu_ids_a: Vec<u32>,
+    #[cfg(not(target_arch = "wasm32"))]
+    cpu_ids_b: Vec<u32>,
+    #[cfg(not(target_arch = "wasm32"))]
+    cpu_rgba: Vec<u8>,
     current_filter_mode: wgpu::FilterMode,
 
     reverse: bool,
@@ -359,17 +379,23 @@ impl ObamifyApp {
             .expect("eframe must be built with the 'wgpu' feature and Renderer::Wgpu")
             .clone();
         #[cfg(not(target_arch = "wasm32"))]
+        let use_cpu_renderer = match std::env::var("OBAMIFY_RENDERER").as_deref() {
+            Ok("cpu") => true,
+            _ => false,
+        };
+        #[cfg(not(target_arch = "wasm32"))]
         let profile_enabled = std::env::var_os("OBAMIFY_PROFILE").is_some();
         #[cfg(not(target_arch = "wasm32"))]
         if profile_enabled {
             let info = rs.adapter.get_info();
             log::info!(
-                "OBAMIFY_PROFILE adapter name='{}' backend={:?} device_type={:?} driver='{}' driver_info='{}'",
+                "OBAMIFY_PROFILE adapter name='{}' backend={:?} device_type={:?} driver='{}' driver_info='{}' renderer='{}'",
                 info.name,
                 info.backend,
                 info.device_type,
                 info.driver,
                 info.driver_info,
+                if use_cpu_renderer { "cpu-jfa" } else { "wgpu" },
             );
         }
         let device = &rs.device;
@@ -443,6 +469,7 @@ impl ObamifyApp {
             contents: bytemuck::bytes_of(&params_jfa),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
+        let jfa_param_staging = Self::make_jfa_param_staging(device, size);
 
         // === Textures ===
         let (ids_a, ids_a_view) = Self::make_ids_texture(device, size, Some("ids_a"));
@@ -860,6 +887,32 @@ impl ObamifyApp {
                 },
             ],
         });
+        let shade_bg_b = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("bg_shade_b"),
+            layout: &shade_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&ids_b_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&nearest_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&seed_tex_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&color_lookup_tex_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: params_common_buf.as_entire_binding(),
+                },
+            ],
+        });
 
         #[cfg(not(target_arch = "wasm32"))]
         let (progress_tx, progress_rx) = mpsc::sync_channel::<ProgressMsg>(1);
@@ -880,6 +933,7 @@ impl ObamifyApp {
             sim,
             params_common_buf,
             params_jfa_buf,
+            jfa_param_staging,
             seed_tex,
             seed_tex_view,
             color_lookup_tex,
@@ -905,6 +959,7 @@ impl ObamifyApp {
             jfa_bg_a_to_b,
             jfa_bg_b_to_a,
             shade_bg,
+            shade_bg_b,
             //prev_frame_time: std::time::Instant::now(),
             #[cfg(not(target_arch = "wasm32"))]
             progress_tx,
@@ -920,6 +975,14 @@ impl ObamifyApp {
             current_drawing_id: Arc::new(AtomicU32::new(0)),
             #[cfg(not(target_arch = "wasm32"))]
             runtime_profile: RuntimeProfile::new(profile_enabled),
+            #[cfg(not(target_arch = "wasm32"))]
+            use_cpu_renderer,
+            #[cfg(not(target_arch = "wasm32"))]
+            cpu_ids_a: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            cpu_ids_b: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            cpu_rgba: Vec::new(),
             #[cfg(target_arch = "wasm32")]
             worker: None,
             #[cfg(target_arch = "wasm32")]
@@ -1092,6 +1155,35 @@ impl ObamifyApp {
             ..Default::default()
         });
         (tex, view)
+    }
+
+    fn make_jfa_param_staging(device: &wgpu::Device, size: (u32, u32)) -> Vec<wgpu::Buffer> {
+        let max_dim = size.0.max(size.1);
+        let mut step = 1u32;
+        while step < max_dim {
+            step <<= 1;
+        }
+        step >>= 1;
+
+        let pass_limit = jfa_pass_count(max_dim);
+        let mut buffers = Vec::with_capacity(pass_limit as usize);
+        while step >= 1 && buffers.len() < pass_limit as usize {
+            let params = ParamsJfa {
+                width: size.0,
+                height: size.1,
+                step,
+                _pad: 0,
+            };
+            buffers.push(
+                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("params_jfa_staging"),
+                    contents: bytemuck::bytes_of(&params),
+                    usage: wgpu::BufferUsages::COPY_SRC,
+                }),
+            );
+            step >>= 1;
+        }
+        buffers
     }
 
     fn make_color_texture(
@@ -1379,6 +1471,32 @@ impl ObamifyApp {
                 },
             ],
         });
+        self.shade_bg_b = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("bg_shade_b"),
+            layout: &self.shade_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&self.ids_b_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.nearest_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&self.seed_tex_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&self.color_lookup_tex_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: self.params_common_buf.as_entire_binding(),
+                },
+            ],
+        });
     }
 
     fn resize_textures(&mut self, device: &wgpu::Device, new_size: (u32, u32), rebuild_bg: bool) {
@@ -1419,6 +1537,7 @@ impl ObamifyApp {
             contents: bytemuck::bytes_of(&params_jfa),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
+        self.jfa_param_staging = Self::make_jfa_param_staging(device, self.size);
         if rebuild_bg {
             self.rebuild_bind_groups(device);
         }
@@ -1427,10 +1546,16 @@ impl ObamifyApp {
         self.egui_tex_id = None;
     }
 
-    fn run_gpu(&mut self, rs: &egui_wgpu::RenderState) {
+    fn run_gpu(
+        &mut self,
+        rs: &egui_wgpu::RenderState,
+        #[cfg(not(target_arch = "wasm32"))] profile_stages: bool,
+    ) {
         let device = &rs.device;
 
         // Prepare commands
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut stage_started = profile_stages.then(Instant::now);
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("voronoi_jfa_encoder"),
         });
@@ -1477,6 +1602,20 @@ impl ObamifyApp {
             rpass.draw(0..self.seed_count, 0..1);
         }
 
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut seed_setup_time = None;
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut jfa_stage_times = Vec::new();
+        #[cfg(not(target_arch = "wasm32"))]
+        if profile_stages {
+            rs.queue.submit(std::iter::once(encoder.finish()));
+            let _ = device.poll(wgpu::PollType::Wait);
+            seed_setup_time = stage_started.map(|start| start.elapsed());
+            encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("voronoi_jfa_encoder"),
+            });
+        }
+
         // 3) JFA passes, ping-pong A<->B
 
         let max_dim = self.size.0.max(self.size.1);
@@ -1491,19 +1630,13 @@ impl ObamifyApp {
         let mut is_first_jfa_pass = true;
         let mut passes_run = 0;
         while step >= 1 && passes_run < pass_limit {
-            let pj = ParamsJfa {
-                width: self.size.0,
-                height: self.size.1,
-                step,
-                _pad: 0,
-            };
-            let staging = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("params_jfa_staging"),
-                contents: bytemuck::bytes_of(&pj),
-                usage: wgpu::BufferUsages::COPY_SRC,
-            });
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                stage_started = profile_stages.then(Instant::now);
+            }
+            let staging = &self.jfa_param_staging[passes_run as usize];
             encoder.copy_buffer_to_buffer(
-                &staging,
+                staging,
                 0,
                 &self.params_jfa_buf,
                 0,
@@ -1546,6 +1679,15 @@ impl ObamifyApp {
                     &[],
                 );
                 rpass.draw(0..4, 0..1);
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            if profile_stages {
+                rs.queue.submit(std::iter::once(encoder.finish()));
+                let _ = device.poll(wgpu::PollType::Wait);
+                jfa_stage_times.push(stage_started.map(|start| start.elapsed()).unwrap());
+                encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("voronoi_jfa_encoder"),
+                });
             }
             is_first_jfa_pass = false;
             flip = !flip;
@@ -1595,85 +1737,219 @@ impl ObamifyApp {
         // }
 
         // 4) Shade to color (the final IDs are in A if flip is true, else in B).
-        // Our shade BG was built with ids_a_view at binding 0. If the last write ended in B,
-        // we temporarily rebind with B for this dispatch.
+        // Select the cached bind group for the texture holding the final IDs.
         let shade_with_b = flip; // if true, IDs live in B
-        if shade_with_b {
-            let tmp_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("bg_shade_tmp_b"),
-                layout: &self.shade_bgl,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(&self.ids_b_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::Sampler(&self.nearest_sampler),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::TextureView(&self.seed_tex_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: wgpu::BindingResource::TextureView(&self.color_lookup_tex_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: self.params_common_buf.as_entire_binding(),
-                    },
-                ],
-            });
-            let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("shade"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &self.color_view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-            });
-            rpass.set_pipeline(&self.shade_pipeline);
-            rpass.set_bind_group(0, &tmp_bg, &[]);
-            rpass.draw(0..4, 0..1);
-        } else {
-            let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("shade"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &self.color_view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-            });
-            rpass.set_pipeline(&self.shade_pipeline);
-            rpass.set_bind_group(0, &self.shade_bg, &[]);
-            rpass.draw(0..4, 0..1);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            stage_started = profile_stages.then(Instant::now);
         }
+        let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("shade"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &self.color_view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+        });
+        rpass.set_pipeline(&self.shade_pipeline);
+        rpass.set_bind_group(
+            0,
+            if shade_with_b {
+                &self.shade_bg_b
+            } else {
+                &self.shade_bg
+            },
+            &[],
+        );
+        rpass.draw(0..4, 0..1);
+        drop(rpass);
 
         // Submit
         rs.queue.submit(std::iter::once(encoder.finish()));
+        #[cfg(not(target_arch = "wasm32"))]
+        if profile_stages {
+            let _ = device.poll(wgpu::PollType::Wait);
+            let jfa_ms = jfa_stage_times
+                .iter()
+                .map(|time| format!("{:.2}", time.as_secs_f64() * 1000.0))
+                .collect::<Vec<_>>()
+                .join(",");
+            log::info!(
+                "OBAMIFY_PROFILE_STAGES renderer=wgpu seed_setup_ms={:.2} jfa_pass_ms=[{}] shade_ms={:.2}",
+                seed_setup_time.unwrap_or_default().as_secs_f64() * 1000.0,
+                jfa_ms,
+                stage_started
+                    .map(|start| start.elapsed())
+                    .unwrap_or_default()
+                    .as_secs_f64()
+                    * 1000.0,
+            );
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn run_cpu(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, profile_stages: bool) {
+        const INVALID_ID: u32 = u32::MAX;
+        const NEIGHBORS: [(i32, i32); 8] = [
+            (1, 0),
+            (-1, 0),
+            (0, 1),
+            (0, -1),
+            (1, 1),
+            (1, -1),
+            (-1, 1),
+            (-1, -1),
+        ];
+
+        let mut stage_started = Instant::now();
+        let width = self.size.0 as usize;
+        let height = self.size.1 as usize;
+        let pixel_count = width * height;
+        self.cpu_ids_a.resize(pixel_count, INVALID_ID);
+        self.cpu_ids_b.resize(pixel_count, INVALID_ID);
+        self.cpu_rgba.resize(pixel_count * 4, 0);
+        self.cpu_ids_a.fill(INVALID_ID);
+
+        // Match the point rasterization in seed.wgsl: the vertex position is
+        // shifted by half a pixel before it is converted to screen space.
+        for (seed_id, seed) in self.seeds.iter().enumerate() {
+            let x = (seed.xy[0] + 0.5).floor() as i32;
+            let y = (seed.xy[1] + 0.5).floor() as i32;
+            if x >= 0 && y >= 0 && x < width as i32 && y < height as i32 {
+                self.cpu_ids_a[y as usize * width + x as usize] = seed_id as u32;
+            }
+        }
+        let seed_setup_time = stage_started.elapsed();
+
+        let max_dim = width.max(height) as u32;
+        let mut step = 1u32;
+        while step < max_dim {
+            step <<= 1;
+        }
+        step >>= 1;
+
+        let colors = self.colors.read().unwrap();
+        let pass_limit = jfa_pass_count(max_dim);
+        let mut passes_run = 0;
+        let mut jfa_times = Vec::with_capacity(pass_limit as usize);
+        while step >= 1 && passes_run < pass_limit {
+            stage_started = Instant::now();
+            let step_i = step as i32;
+            {
+                let src = &self.cpu_ids_a;
+                let dst = &mut self.cpu_ids_b;
+                dst.par_chunks_mut(width).enumerate().for_each(|(y, row)| {
+                    for (x, output) in row.iter_mut().enumerate() {
+                        let index = y * width + x;
+                        let px = x as f32;
+                        let py = y as f32;
+                        let mut best_id = src[index];
+                        let mut best_distance = if best_id == INVALID_ID {
+                            3.4e38f32
+                        } else {
+                            let seed = self.seeds[best_id as usize].xy;
+                            let dx = px - seed[0];
+                            let dy = py - seed[1];
+                            dx * dx + dy * dy
+                        };
+
+                        for (dx, dy) in NEIGHBORS {
+                            let qx = x as i32 + dx * step_i;
+                            let qy = y as i32 + dy * step_i;
+                            if qx < 0 || qy < 0 || qx >= width as i32 || qy >= height as i32 {
+                                continue;
+                            }
+                            let candidate = src[qy as usize * width + qx as usize];
+                            if candidate == INVALID_ID {
+                                continue;
+                            }
+                            let seed = self.seeds[candidate as usize].xy;
+                            let ddx = px - seed[0];
+                            let ddy = py - seed[1];
+                            let distance = ddx * ddx + ddy * ddy;
+                            if distance < best_distance {
+                                best_distance = distance;
+                                best_id = candidate;
+                            }
+                        }
+                        *output = best_id;
+                    }
+                });
+            }
+            std::mem::swap(&mut self.cpu_ids_a, &mut self.cpu_ids_b);
+            jfa_times.push(stage_started.elapsed());
+            step >>= 1;
+            passes_run += 1;
+        }
+
+        stage_started = Instant::now();
+        self.cpu_rgba
+            .par_chunks_exact_mut(4)
+            .enumerate()
+            .for_each(|(index, rgba)| {
+                let seed_id = self.cpu_ids_a[index];
+                if seed_id == INVALID_ID {
+                    rgba.copy_from_slice(&[0, 0, 0, 255]);
+                } else {
+                    let color = colors[seed_id as usize].rgba;
+                    for channel in 0..4 {
+                        rgba[channel] = (color[channel] * 255.0).round().clamp(0.0, 255.0) as u8;
+                    }
+                }
+            });
+        let shade_time = stage_started.elapsed();
+
+        stage_started = Instant::now();
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.color_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &self.cpu_rgba,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(4 * self.size.0),
+                rows_per_image: Some(self.size.1),
+            },
+            wgpu::Extent3d {
+                width: self.size.0,
+                height: self.size.1,
+                depth_or_array_layers: 1,
+            },
+        );
+        if profile_stages {
+            let _ = device.poll(wgpu::PollType::Wait);
+        }
+        let upload_time = stage_started.elapsed();
+
+        if profile_stages {
+            let jfa_ms = jfa_times
+                .iter()
+                .map(|time| format!("{:.2}", time.as_secs_f64() * 1000.0))
+                .collect::<Vec<_>>()
+                .join(",");
+            log::info!(
+                "OBAMIFY_PROFILE_STAGES renderer=cpu-jfa seed_setup_ms={:.2} jfa_pass_ms=[{}] shade_ms={:.2} texture_upload_ms={:.2}",
+                seed_setup_time.as_secs_f64() * 1000.0,
+                jfa_ms,
+                shade_time.as_secs_f64() * 1000.0,
+                upload_time.as_secs_f64() * 1000.0,
+            );
+        }
     }
 
     fn stop_recording_gif(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
         self.gif_recorder.stop();
         self.gui.animate = false;
-        self.resize_textures(
-            device,
-            (default_resolution(), default_resolution()),
-            false,
-        );
+        self.resize_textures(device, (default_resolution(), default_resolution()), false);
         self.reset_sim(device, queue);
     }
 

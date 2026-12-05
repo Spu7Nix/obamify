@@ -2392,6 +2392,7 @@ dependencies = [
  "palette",
  "pathfinding",
  "pollster",
+ "rayon",
  "rfd",
  "serde",
  "serde-wasm-bindgen",

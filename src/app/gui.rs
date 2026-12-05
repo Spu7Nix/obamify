@@ -3,12 +3,12 @@ use super::DRAWING_ALPHA;
 
 use super::GuiMode;
 use super::ObamifyApp;
-use crate::app::default_resolution;
 use crate::app::calculate;
 use crate::app::calculate::ProgressMsg;
 use crate::app::calculate::util::CropScale;
 use crate::app::calculate::util::GenerationSettings;
 use crate::app::calculate::util::SourceImg;
+use crate::app::default_resolution;
 use crate::app::gif_recorder::GIF_FRAMERATE;
 use crate::app::gif_recorder::GIF_RESOLUTION;
 use crate::app::gif_recorder::GifStatus;
@@ -220,24 +220,30 @@ impl App for ObamifyApp {
             );
         } else {
             #[cfg(not(target_arch = "wasm32"))]
-            let profile_render_start = self
-                .runtime_profile
-                .enabled
-                .then(std::time::Instant::now);
+            let profile_render_start = self.runtime_profile.enabled.then(std::time::Instant::now);
+            #[cfg(not(target_arch = "wasm32"))]
+            let profile_stages = self.runtime_profile.enabled
+                && std::env::var_os("OBAMIFY_PROFILE_STAGES").is_some();
+            #[cfg(not(target_arch = "wasm32"))]
+            if self.use_cpu_renderer {
+                self.run_cpu(device, &rs.queue, profile_stages);
+            } else {
+                self.run_gpu(rs, profile_stages);
+            }
+            #[cfg(target_arch = "wasm32")]
             self.run_gpu(rs);
             #[cfg(not(target_arch = "wasm32"))]
             if let Some(start) = profile_render_start {
-                // Wait for this frame's GPU work so the timing includes execution,
-                // not only command submission. This happens only in profile mode.
-                let _ = device.poll(egui_wgpu::wgpu::PollType::Wait);
+                if !self.use_cpu_renderer {
+                    // Wait for this frame's GPU work so the timing includes execution,
+                    // not only command submission. This happens only in profile mode.
+                    let _ = device.poll(egui_wgpu::wgpu::PollType::Wait);
+                }
                 profile_render_time = start.elapsed();
             }
 
             #[cfg(not(target_arch = "wasm32"))]
-            let profile_motion_start = self
-                .runtime_profile
-                .enabled
-                .then(std::time::Instant::now);
+            let profile_motion_start = self.runtime_profile.enabled.then(std::time::Instant::now);
             if self.gui.animate {
                 if self.gif_recorder.is_recording() {
                     if self.gif_recorder.no_inflight() {
@@ -280,10 +286,18 @@ impl App for ObamifyApp {
                 } else {
                     self.sim.update(&mut self.seeds, self.size.0);
                 }
-                rs.queue
-                    .write_buffer(&self.seed_buf, 0, bytemuck::cast_slice(&self.seeds));
-                // Update seed texture for WebGL compatibility
-                self.update_seed_texture_data(&rs.queue, &self.seeds);
+                #[cfg(not(target_arch = "wasm32"))]
+                if !self.use_cpu_renderer {
+                    rs.queue
+                        .write_buffer(&self.seed_buf, 0, bytemuck::cast_slice(&self.seeds));
+                    self.update_seed_texture_data(&rs.queue, &self.seeds);
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    rs.queue
+                        .write_buffer(&self.seed_buf, 0, bytemuck::cast_slice(&self.seeds));
+                    self.update_seed_texture_data(&rs.queue, &self.seeds);
+                }
             }
             #[cfg(not(target_arch = "wasm32"))]
             if let Some(start) = profile_motion_start {
@@ -1249,6 +1263,11 @@ impl App for ObamifyApp {
             self.seed_count,
             crate::app::jfa_pass_count(self.size.0.max(self.size.1)),
             self.gui.animate,
+            if self.use_cpu_renderer {
+                "cpu-jfa"
+            } else {
+                "wgpu"
+            },
         );
     }
 }
