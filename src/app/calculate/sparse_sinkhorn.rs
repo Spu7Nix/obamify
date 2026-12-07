@@ -12,7 +12,6 @@ use wgpu::util::DeviceExt;
 
 const BASE_CANDIDATE_COUNT: usize = 50;
 const MAX_CANDIDATE_COUNT: usize = 1_000;
-const DEFAULT_SINKHORN_ITERATIONS: u32 = 60;
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -41,11 +40,27 @@ pub fn process<S: ProgressSink>(
     let node_count = side * side;
     let default_candidate_count = (BASE_CANDIDATE_COUNT * side * side / (64 * 64))
         .clamp(BASE_CANDIDATE_COUNT, MAX_CANDIDATE_COUNT);
-    let candidate_count = std::env::var("OBAMIFY_SINKHORN_CANDIDATE_COUNT")
+    #[cfg(test)]
+    let candidate_override = std::env::var("OBAMIFY_SINKHORN_CANDIDATE_COUNT")
         .ok()
-        .and_then(|value| value.parse::<usize>().ok())
+        .and_then(|value| value.parse::<usize>().ok());
+    #[cfg(not(test))]
+    let candidate_override = None;
+    let candidate_count = (settings.sparse_sinkhorn_candidates != 0)
+        .then_some(settings.sparse_sinkhorn_candidates)
+        .or(candidate_override)
         .unwrap_or(default_candidate_count)
         .clamp(BASE_CANDIDATE_COUNT, MAX_CANDIDATE_COUNT);
+
+    #[cfg(test)]
+    let iteration_override = std::env::var("OBAMIFY_SINKHORN_ITERATIONS")
+        .ok()
+        .and_then(|value| value.parse::<u32>().ok());
+    #[cfg(not(test))]
+    let iteration_override = None;
+    let iteration_count = iteration_override
+        .unwrap_or(settings.sparse_sinkhorn_iterations)
+        .clamp(1, 5_000);
     let spatial_radius = (side / 16).clamp(4, 16);
     let local_candidate_count = (2 * spatial_radius + 1).pow(2);
     let candidate_pool_limit = (candidate_count * 4)
@@ -91,6 +106,7 @@ pub fn process<S: ProgressSink>(
         &column_edges,
         epsilon,
         candidate_count,
+        iteration_count,
         &mut |fraction| tx.send(ProgressMsg::Progress(0.05 + fraction * 0.80)),
     )?;
     if cancel.load(Ordering::Relaxed) {
@@ -307,14 +323,11 @@ fn run_sinkhorn(
     column_edges: &[u32],
     epsilon: f32,
     candidate_count: usize,
+    iterations: u32,
     progress: &mut dyn FnMut(f32),
 ) -> Result<Vec<f32>, Box<dyn Error>> {
     let device = &gpu.device;
-    let iterations = std::env::var("OBAMIFY_SINKHORN_ITERATIONS")
-        .ok()
-        .and_then(|value| value.parse::<u32>().ok())
-        .unwrap_or(DEFAULT_SINKHORN_ITERATIONS)
-        .clamp(1, 5_000);
+    let iterations = iterations.clamp(1, 5_000);
     let edge_count = costs.len();
     if edge_count != node_count * candidate_count {
         return Err("sparse Sinkhorn candidate edge count does not match configured K".into());
