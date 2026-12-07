@@ -120,6 +120,7 @@ impl CropScale {
 pub enum Algorithm {
     Optimal,
     Genetic,
+    SparseSinkhornGpu,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -182,7 +183,6 @@ impl GenerationSettings {
         let data = img.into_raw();
         self.custom_target = Some((w, h, data));
     }
-
 }
 
 pub fn load_weights(source: SourceImg) -> Vec<i64> {

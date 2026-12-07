@@ -753,6 +753,9 @@ impl App for ObamifyApp {
                                                     calculate::util::Algorithm::Genetic => {
                                                         "fast algorithm"
                                                     }
+                                                    calculate::util::Algorithm::SparseSinkhornGpu => {
+                                                        "sparse GPU Sinkhorn (approx.)"
+                                                    }
                                                 };
 
                                                 egui::ComboBox::from_id_salt("algorithm_select")
@@ -768,6 +771,11 @@ impl App for ObamifyApp {
                                                             algorithm = "fast algorithm";
                                                             settings.algorithm =
                                                                 calculate::util::Algorithm::Genetic;
+                                                        }
+                                                        #[cfg(not(target_arch = "wasm32"))]
+                                                        if ui.button("sparse GPU Sinkhorn (approx.)").on_hover_text("Approximate matching on the active WGPU adapter using a sparse candidate graph.").clicked() {
+                                                            algorithm = "sparse GPU Sinkhorn (approx.)";
+                                                            settings.algorithm = calculate::util::Algorithm::SparseSinkhornGpu;
                                                         }
                                                     });
                                             },
@@ -817,6 +825,10 @@ impl App for ObamifyApp {
 
                                         #[cfg(not(target_arch = "wasm32"))]
                                         {
+                                            let gpu = calculate::GpuContext {
+                                                device: rs.device.clone(),
+                                                queue: rs.queue.clone(),
+                                            };
                                             std::thread::spawn({
                                                 let tx = self.progress_tx.clone();
                                                 let cancelled = self.gui.process_cancelled.clone();
@@ -830,6 +842,7 @@ impl App for ObamifyApp {
                                                         settings,
                                                         &mut tx.clone(),
                                                         cancelled,
+                                                        Some(&gpu),
                                                     );
                                                     if profile {
                                                         log::info!(
@@ -838,6 +851,7 @@ impl App for ObamifyApp {
                                                         );
                                                     }
                                                     if let Err(err) = result {
+                                                        log::error!("generation failed: {err}");
                                                         tx.send(ProgressMsg::Error(
                                                             err.to_string(),
                                                         ))
@@ -897,10 +911,11 @@ impl App for ObamifyApp {
                                     self.gui.last_progress = p;
                                 }
                                 ProgressMsg::Error(err) => {
-                                    ui.label(format!("error: {}", err));
-                                    if ui.button("close").clicked() {
-                                        ui.close();
-                                    }
+                                    log::error!("generation failed: {err}");
+                                    self.gui.show_error(err);
+                                    self.gui.hide_progress_modal();
+                                    ui.close();
+                                    break;
                                 }
                                 ProgressMsg::UpdatePreview {
                                     width,

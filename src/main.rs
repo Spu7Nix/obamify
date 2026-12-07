@@ -15,6 +15,25 @@ fn main() -> eframe::Result {
                 eframe::icon_data::from_png_bytes(&include_bytes!("../assets/icon128.png")[..])
                     .expect("Failed to load icon"),
             ),
+        wgpu_options: egui_wgpu::WgpuConfiguration {
+            wgpu_setup: egui_wgpu::WgpuSetup::CreateNew(egui_wgpu::WgpuSetupCreateNew {
+                device_descriptor: std::sync::Arc::new(|adapter| {
+                    // egui-wgpu defaults GL devices to WebGL2 limits, which disable
+                    // storage buffers. Native GL adapters can support compute/storage.
+                    let mut limits = adapter.limits();
+                    limits.max_texture_dimension_2d = limits.max_texture_dimension_2d.min(8192);
+                    egui_wgpu::wgpu::DeviceDescriptor {
+                        label: Some("egui_device"),
+                        required_features: egui_wgpu::wgpu::Features::default(),
+                        required_limits: limits,
+                        memory_hints: egui_wgpu::wgpu::MemoryHints::default(),
+                        trace: Default::default(),
+                    }
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
         ..Default::default()
     };
     eframe::run_native(

@@ -2,6 +2,8 @@
 use std::sync::{Arc, atomic::AtomicBool};
 #[cfg(not(target_arch = "wasm32"))]
 pub mod drawing_process;
+#[cfg(not(target_arch = "wasm32"))]
+mod sparse_sinkhorn;
 pub mod util;
 
 #[cfg(target_arch = "wasm32")]
@@ -22,6 +24,13 @@ use crate::app::{
 use egui::ahash::AHasher;
 use pathfinding::prelude::Weights;
 use serde::{Deserialize, Serialize};
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone)]
+pub struct GpuContext {
+    pub device: wgpu::Device,
+    pub queue: wgpu::Queue,
+}
 
 #[inline(always)]
 fn heuristic(
@@ -486,10 +495,15 @@ pub fn process<S: ProgressSink>(
     settings: GenerationSettings,
     tx: &mut S,
     cancel: Arc<AtomicBool>,
+    gpu: Option<&GpuContext>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     match settings.algorithm {
         Algorithm::Optimal => process_optimal(unprocessed, settings, tx, cancel),
         Algorithm::Genetic => process_genetic(unprocessed, settings, tx, cancel),
+        Algorithm::SparseSinkhornGpu => {
+            let gpu = gpu.ok_or("GPU context is unavailable for sparse Sinkhorn")?;
+            sparse_sinkhorn::process(unprocessed, settings, tx, gpu, cancel)
+        }
     }
 }
 
@@ -502,5 +516,6 @@ pub fn process<S: ProgressSink>(
     match settings.algorithm {
         Algorithm::Optimal => process_optimal(unprocessed, settings, tx),
         Algorithm::Genetic => process_genetic(unprocessed, settings, tx),
+        Algorithm::SparseSinkhornGpu => process_genetic(unprocessed, settings, tx),
     }
 }
