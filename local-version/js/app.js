@@ -11,6 +11,20 @@
   const GIF_FRAMES = 110;
   const GIF_DELAY = 8; // 1/100 s -> 12.5 fps
 
+  const SAMPLE_IMAGES = window.OBAMIFY_SAMPLE_IMAGES || {};
+  const SAMPLES = {
+    src: [
+      { url: SAMPLE_IMAGES.tank, label: 'танк' },
+      { url: SAMPLE_IMAGES.cat, label: 'кот' },
+      { url: SAMPLE_IMAGES.wisetree, label: 'мудрое дерево' },
+    ],
+    tgt: [
+      { url: SAMPLE_IMAGES.wisetree, label: 'мудрое дерево' },
+      { url: SAMPLE_IMAGES.obama, label: 'обама' },
+      { url: SAMPLE_IMAGES.cat, label: 'кот' },
+    ],
+  };
+
   const $ = (id) => document.getElementById(id);
   const view = $('view');
   const ctx = view.getContext('2d', { alpha: false });
@@ -406,7 +420,21 @@
 
     const pick = () => input.click();
 
-    const load = (file) => {
+    const apply = (img, name) => {
+      state.img = img;
+      state.name = name || 'image';
+      state.crop = { x: 0, y: 0, scale: 1 };
+      zoom.value = '1';
+      zoom.disabled = false;
+      card.classList.add('has-image');
+      state.canvas.parentElement.classList.add('has-image');
+      nameEl.textContent = state.name;
+      nameEl.title = state.name + ' — нажмите, чтобы заменить';
+      drawPreview(state);
+      scheduleGenerate(500);
+    };
+
+    const loadFile = (file) => {
       if (!file) return;
       if (!file.type || !file.type.startsWith('image/')) {
         toast('Это не картинка: ' + (file.name || 'файл'), true);
@@ -416,17 +444,7 @@
       const img = new Image();
       img.onload = () => {
         URL.revokeObjectURL(url);
-        state.img = img;
-        state.name = file.name || 'image';
-        state.crop = { x: 0, y: 0, scale: 1 };
-        zoom.value = '1';
-        zoom.disabled = false;
-        card.classList.add('has-image');
-        state.canvas.parentElement.classList.add('has-image');
-        nameEl.textContent = state.name;
-        nameEl.title = state.name + ' — нажмите, чтобы заменить';
-        drawPreview(state);
-        scheduleGenerate(500);
+        apply(img, file.name);
       };
       img.onerror = () => {
         URL.revokeObjectURL(url);
@@ -435,8 +453,35 @@
       img.src = url;
     };
 
+    const loadURL = (url, name) => {
+      const img = new Image();
+      img.onload = () => apply(img, name);
+      img.onerror = () => toast('Не удалось загрузить пример', true);
+      img.src = url;
+    };
+    state.loadURL = loadURL;
+
+    // sample thumbnails
+    const sampleWrap = card.querySelector('.samples');
+    if (sampleWrap) {
+      const list = (SAMPLES[card.id === 'srcCard' ? 'src' : 'tgt'] || []).filter((s) => s.url);
+      for (const sample of list) {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'sample';
+        b.title = sample.label;
+        b.setAttribute('aria-label', 'пример: ' + sample.label);
+        b.style.backgroundImage = `url("${sample.url}")`;
+        b.addEventListener('click', (e) => {
+          e.stopPropagation();
+          loadURL(sample.url, sample.label);
+        });
+        sampleWrap.appendChild(b);
+      }
+    }
+
     input.addEventListener('change', () => {
-      load(input.files && input.files[0]);
+      loadFile(input.files && input.files[0]);
       input.value = '';
     });
 
@@ -469,7 +514,7 @@
       e.stopPropagation();
       card.classList.remove('dragover');
       const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
-      load(f);
+      loadFile(f);
     });
 
     // panning + click-to-replace
@@ -548,6 +593,12 @@
   // ------------------------------------------------------------ init
   setupImage(S.src, $('srcCard'), $('srcFile'), $('srcZoom'), $('srcName'));
   setupImage(S.tgt, $('tgtCard'), $('tgtFile'), $('tgtZoom'), $('tgtName'));
+
+  $('demoBtn').addEventListener('click', () => {
+    S.src.loadURL(SAMPLE_IMAGES.tank, 'танк');
+    S.tgt.loadURL(SAMPLE_IMAGES.wisetree, 'мудрое дерево');
+    toast('Пример: танк → мудрое дерево');
+  });
 
   strength.addEventListener('input', () => {
     S.strength = parseInt(strength.value, 10);

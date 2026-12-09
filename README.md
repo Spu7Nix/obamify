@@ -30,7 +30,7 @@ Run 'xattr -C <path/to/app.app>' in your terminal to remove the damaged app warn
 4. Run `trunk serve --release --open`
 
 #### Running without a build step
-[`web-local/`](web-local/README.md) contains a dependency-free JavaScript port of the algorithm. Open [`web-local/index.html`](web-local/index.html) directly in a browser — no Rust, Trunk or server required. Load a start image and a target image, and the first one morphs into the second.
+[`local-version/`](local-version/README.md) contains a dependency-free JavaScript port of the algorithm. Open [`local-version/index.html`](local-version/index.html) directly in a browser — no Rust, Trunk or server required. Load a start image and a target image (or pick one of the built-in examples), and the first one morphs into the second.
 
 # Contributing
 

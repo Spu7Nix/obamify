@@ -208,6 +208,30 @@ button, input, select { font: inherit; color: inherit; }
 .zoomrow input { width: 100%; accent-color: var(--accent); }
 .zoomrow input:disabled { opacity: 0.35; }
 
+.samples {
+  display: flex;
+  gap: 6px;
+  margin: 8px 2px 0;
+  min-height: 30px;
+}
+.sample {
+  width: 30px; height: 30px;
+  padding: 0;
+  border-radius: 8px;
+  border: 1px solid #2b323d;
+  background-color: #0b0d10;
+  background-size: cover;
+  background-position: center;
+  cursor: pointer;
+  transition: border-color 0.15s, transform 0.15s;
+  flex: none;
+}
+.sample:hover, .sample:focus-visible {
+  border-color: var(--accent);
+  transform: translateY(-1px);
+  outline: none;
+}
+
 /* ----------------------------------------------------------- settings */
 .settings {
   background: var(--panel);
@@ -352,7 +376,7 @@ input[type="range"] {
 /* --------------------------------------------------------------- toast */
 .toast {
   position: fixed;
-  left: 50%; bottom: 26px;
+  left: 50%; bottom: 92px;
   transform: translateX(-50%) translateY(8px);
   background: #171b21;
   border: 1px solid #333b47;

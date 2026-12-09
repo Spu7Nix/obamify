@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>obamify local — превращение картинки</title>
+<title>obamify — локальная версия</title>
 <link rel="icon" href="data:,">
 <link rel="stylesheet" href="style.css">
 </head>
@@ -12,7 +12,7 @@
   <div class="brand">
     <span class="logo" aria-hidden="true"></span>
     <span class="brand-name">obamify</span>
-    <span class="badge">local</span>
+    <span class="badge">local version</span>
   </div>
   <div class="tagline">начальная картинка превращается в целевую</div>
   <button class="icon-btn" id="helpBtn" title="как это работает">?</button>
@@ -26,7 +26,7 @@
       <div class="empty" id="emptyHint">
         <div class="empty-icon">◧</div>
         <p>Загрузите две картинки</p>
-        <small>перетащите файлы в карточки справа или нажмите на них</small>
+        <small>перетащите файлы в карточки, нажмите на них или выберите пример</small>
       </div>
 
       <div class="overlay hidden" id="overlay">
@@ -41,6 +41,7 @@
     <div class="stage-bar">
       <button class="btn" id="playBtn" disabled>⏸ Пауза</button>
       <button class="btn" id="replayBtn" disabled>↺ Заново</button>
+      <button class="btn" id="demoBtn">✨ Пример</button>
       <span class="stage-hint" id="stageHint"></span>
     </div>
   </section>
@@ -61,6 +62,7 @@
           <label for="srcZoom">кадр</label>
           <input type="range" id="srcZoom" min="1" max="4" step="0.01" value="1" disabled>
         </div>
+        <div class="samples" id="srcSamples" aria-label="примеры фото"></div>
         <input type="file" id="srcFile" accept="image/*" hidden>
       </div>
 
@@ -80,6 +82,7 @@
           <label for="tgtZoom">кадр</label>
           <input type="range" id="tgtZoom" min="1" max="4" step="0.01" value="1" disabled>
         </div>
+        <div class="samples" id="tgtSamples" aria-label="примеры фото"></div>
         <input type="file" id="tgtFile" accept="image/*" hidden>
       </div>
     </div>
@@ -117,13 +120,14 @@
       <li>Для совсем разных сюжетов увеличьте <b>силу превращения</b>: картинка будет сильнее перестраиваться.</li>
       <li>Параметры <b>детализации</b>: меньше — быстрее и крупнее ячейки, больше — мельче и медленнее.</li>
     </ul>
-    <p class="modal-foot">Это локальная реализация obamify (github.com/Spu7Nix/obamify).</p>
+    <p class="modal-foot">Это локальная версия obamify (github.com/Spu7Nix/obamify).</p>
   </div>
 </div>
 
 <div class="toast hidden" id="toast"></div>
 
 <script src="js/core.js"></script>
+<script src="js/samples.js"></script>
 <script src="js/gif.js"></script>
 <script src="js/app.js"></script>
 </body>
