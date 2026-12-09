@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>obamify local — превращение картинки</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="top">
+  <div class="brand">
+    <span class="logo" aria-hidden="true"></span>
+    <span class="brand-name">obamify</span>
+    <span class="badge">local</span>
+  </div>
+  <div class="tagline">начальная картинка превращается в целевую</div>
+  <button class="icon-btn" id="helpBtn" title="как это работает">?</button>
+</header>
+
+<main class="app">
+  <section class="stage">
+    <div class="stage-inner">
+      <canvas id="view" width="512" height="512"></canvas>
+
+      <div class="empty" id="emptyHint">
+        <div class="empty-icon">◧</div>
+        <p>Загрузите две картинки</p>
+        <small>перетащите файлы в карточки справа или нажмите на них</small>
+      </div>
+
+      <div class="overlay hidden" id="overlay">
+        <div class="spinner"></div>
+        <div class="ov-title" id="ovTitle">Считаю превращение…</div>
+        <div class="bar"><div class="bar-fill" id="barFill"></div></div>
+        <div class="ov-pct" id="ovPct">0%</div>
+        <button class="ghost" id="cancelBtn">Отмена</button>
+      </div>
+    </div>
+
+    <div class="stage-bar">
+      <button class="btn" id="playBtn" disabled>⏸ Пауза</button>
+      <button class="btn" id="replayBtn" disabled>↺ Заново</button>
+      <span class="stage-hint" id="stageHint"></span>
+    </div>
+  </section>
+
+  <aside class="side">
+    <div class="cards">
+      <div class="card" id="srcCard">
+        <div class="card-head">
+          <span class="card-title">Начальная</span>
+          <span class="card-sub">что превращаем</span>
+        </div>
+        <div class="drop" id="srcDrop" tabindex="0" role="button" aria-label="выбрать начальную картинку">
+          <canvas width="320" height="320"></canvas>
+          <div class="drop-ph"><span>＋</span><small>выбрать файл</small></div>
+          <div class="drop-name" id="srcName"></div>
+        </div>
+        <div class="zoomrow">
+          <label for="srcZoom">кадр</label>
+          <input type="range" id="srcZoom" min="1" max="4" step="0.01" value="1" disabled>
+        </div>
+        <input type="file" id="srcFile" accept="image/*" hidden>
+      </div>
+
+      <div class="arrow" aria-hidden="true">→</div>
+
+      <div class="card" id="tgtCard">
+        <div class="card-head">
+          <span class="card-title">Целевая</span>
+          <span class="card-sub">во что превращаем</span>
+        </div>
+        <div class="drop" id="tgtDrop" tabindex="0" role="button" aria-label="выбрать целевую картинку">
+          <canvas width="320" height="320"></canvas>
+          <div class="drop-ph"><span>＋</span><small>выбрать файл</small></div>
+          <div class="drop-name" id="tgtName"></div>
+        </div>
+        <div class="zoomrow">
+          <label for="tgtZoom">кадр</label>
+          <input type="range" id="tgtZoom" min="1" max="4" step="0.01" value="1" disabled>
+        </div>
+        <input type="file" id="tgtFile" accept="image/*" hidden>
+      </div>
+    </div>
+
+    <div class="settings">
+      <label class="row" for="strength">
+        <span class="row-label">Сила превращения</span>
+        <output id="strengthOut">50</output>
+      </label>
+      <input type="range" id="strength" min="0" max="100" step="1" value="50">
+      <div class="row-note" id="strengthNote">умеренно: сохраняет композицию</div>
+
+      <label class="row" for="detail">
+        <span class="row-label">Детализация</span>
+      </label>
+      <select id="detail" class="select">
+        <option value="96">96 · быстрее</option>
+        <option value="128" selected>128 · обычная</option>
+        <option value="160">160 · мельче</option>
+      </select>
+    </div>
+
+    <button class="btn primary wide" id="gifBtn" disabled>⬇ Скачать GIF</button>
+    <p class="foot">Всё считается локально в браузере. Картинки никуда не отправляются.</p>
+  </aside>
+</main>
+
+<div class="modal hidden" id="helpModal">
+  <div class="modal-card">
+    <button class="modal-close icon-btn" id="helpClose">×</button>
+    <h2>Как это работает</h2>
+    <p>Каждое изображение делится на сетку ячеек. Алгоритм подбирает такую перестановку пикселей начальной картинки, чтобы на месте целевой получилось похожее на неё изображение, а затем анимирует перелёт ячеек.</p>
+    <ul>
+      <li>Если на обеих картинках есть лицо — совместите глаза: сдвиньте кадр и подберите масштаб в карточках.</li>
+      <li>Для совсем разных сюжетов увеличьте <b>силу превращения</b>: картинка будет сильнее перестраиваться.</li>
+      <li>Параметры <b>детализации</b>: меньше — быстрее и крупнее ячейки, больше — мельче и медленнее.</li>
+    </ul>
+    <p class="modal-foot">Это локальная реализация obamify (github.com/Spu7Nix/obamify).</p>
+  </div>
+</div>
+
+<div class="toast hidden" id="toast"></div>
+
+<script src="js/core.js"></script>
+<script src="js/gif.js"></script>
+<script src="js/app.js"></script>
+</body>
+</html>

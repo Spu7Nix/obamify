@@ -29,6 +29,9 @@ Run 'xattr -C <path/to/app.app>' in your terminal to remove the damaged app warn
 3. Install Trunk with `cargo install --locked trunk`
 4. Run `trunk serve --release --open`
 
+#### Running without a build step
+[`web-local/`](web-local/README.md) contains a dependency-free JavaScript port of the algorithm. Open [`web-local/index.html`](web-local/index.html) directly in a browser — no Rust, Trunk or server required. Load a start image and a target image, and the first one morphs into the second.
+
 # Contributing
 
 Please open an issue or a pull request if you have any suggestions or find any bugs :)
