@@ -1,6 +1,7 @@
 mod calculate;
 mod gif_recorder;
 mod gui;
+mod job;
 mod morph_sim;
 mod preset;
 
@@ -61,38 +62,32 @@ const DEFAULT_RESOLUTION: u32 = 2048;
 #[cfg(target_arch = "wasm32")]
 const DEFAULT_RESOLUTION: u32 = 1024;
 
+#[cfg(not(target_arch = "wasm32"))]
 pub enum GuiMode {
     Transform,
     #[cfg(not(target_arch = "wasm32"))]
     Draw,
 }
 
-use crate::app::{calculate::ProgressMsg, morph_sim::Sim, preset::UnprocessedPreset};
-use crate::app::{calculate::util::GenerationSettings, preset::Preset};
-
+#[cfg(not(target_arch = "wasm32"))]
+use crate::app::calculate::{ProgressMsg, util::GenerationSettings};
+use crate::app::{
+    morph_sim::Sim,
+    preset::{Preset, UnprocessedPreset},
+};
 #[cfg(target_arch = "wasm32")]
-use wasm_bindgen::closure::Closure;
-#[cfg(target_arch = "wasm32")]
-use wasm_bindgen::{JsCast, JsValue};
-#[cfg(target_arch = "wasm32")]
-use web_sys::{Worker, WorkerOptions, WorkerType, js_sys};
+use web_sys::js_sys;
 
 pub struct ObamifyApp {
-    //prev_frame_time: std::time::Instant,
     // UI state
     size: (u32, u32),
     seed_count: u32,
 
+    job: Option<job::Job>,
     #[cfg(not(target_arch = "wasm32"))]
-    progress_tx: mpsc::SyncSender<ProgressMsg>,
-    #[cfg(not(target_arch = "wasm32"))]
-    progress_rx: mpsc::Receiver<ProgressMsg>,
-
-    #[cfg(target_arch = "wasm32")]
-    worker: Option<Worker>,
-
-    #[cfg(target_arch = "wasm32")]
-    inbox: Vec<ProgressMsg>,
+    drawing_rx: Option<mpsc::Receiver<ProgressMsg>>,
+    render_dirty: bool,
+    texture_changed: bool,
 
     gif_recorder: gif_recorder::GifRecorder,
     sim: Sim,
@@ -109,8 +104,6 @@ pub struct ObamifyApp {
 
     // GPU resources (lifetime tied to eframe's RenderState device)
     // Buffers
-    seed_buf: wgpu::Buffer,
-    color_buf: wgpu::Buffer,
     params_common_buf: wgpu::Buffer,
     params_jfa_buf: wgpu::Buffer,
 
@@ -130,13 +123,11 @@ pub struct ObamifyApp {
     color_view: wgpu::TextureView,
 
     // Pipelines
-    clear_pipeline: wgpu::RenderPipeline,
     seed_splat_pipeline: wgpu::RenderPipeline,
     jfa_pipeline: wgpu::RenderPipeline,
     shade_pipeline: wgpu::RenderPipeline,
 
     // Bind group layouts
-    clear_bgl: wgpu::BindGroupLayout,
     seed_bgl: wgpu::BindGroupLayout,
     jfa_bgl: wgpu::BindGroupLayout,
     shade_bgl: wgpu::BindGroupLayout,
@@ -145,17 +136,16 @@ pub struct ObamifyApp {
     nearest_sampler: wgpu::Sampler,
 
     // Bind groups that are re-created when textures change
-    clear_bg_a: wgpu::BindGroup,
-    clear_bg_b: wgpu::BindGroup,
     seed_bg: wgpu::BindGroup,
     jfa_bg_a_to_b: wgpu::BindGroup,
     jfa_bg_b_to_a: wgpu::BindGroup,
     shade_bg: wgpu::BindGroup,
-    preview_image: Option<image::ImageBuffer<image::Rgb<u8>, Vec<u8>>>,
+    preview_image: Option<egui::TextureHandle>,
     #[cfg(not(target_arch = "wasm32"))]
     stroke_count: u32,
 
-    frame_count: u32,
+    #[cfg(not(target_arch = "wasm32"))]
+    frame_count: Arc<AtomicU32>,
 
     gui: gui::GuiState,
     #[cfg(not(target_arch = "wasm32"))]
@@ -179,13 +169,7 @@ impl ObamifyApp {
         self.seeds = seeds;
         self.sim = sim;
 
-        // Update GPU buffers
-        self.seed_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("seeds"),
-            contents: bytemuck::cast_slice(&self.seeds),
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-        });
-
+        self.render_dirty = true;
         // Update seed texture (WebGL compatible)
         let (seed_tex, seed_tex_view) =
             Self::make_seed_texture(device, queue, &self.seeds, self.seed_count);
@@ -204,23 +188,22 @@ impl ObamifyApp {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
 
-        self.color_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("colors"),
-            contents: bytemuck::cast_slice(&colors),
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-        });
-
         // Update color lookup texture (WebGL compatible)
         let (color_lookup_tex, color_lookup_tex_view) =
             Self::make_color_lookup_texture(device, queue, &colors, self.seed_count);
         self.color_lookup_tex = color_lookup_tex;
         self.color_lookup_tex_view = color_lookup_tex_view;
 
-        *self.colors.write().unwrap() = colors;
+        // Old drawing workers may still be winding down. Never replace the
+        // contents of their shared vectors with a differently sized preset.
+        self.colors = Arc::new(RwLock::new(colors));
         #[cfg(not(target_arch = "wasm32"))]
         {
-            *self.pixeldata.write().unwrap() =
-                calculate::drawing_process::PixelData::init_canvas(self.frame_count);
+            self.pixeldata = Arc::new(RwLock::new(
+                calculate::drawing_process::PixelData::init_canvas(
+                    self.frame_count.load(std::sync::atomic::Ordering::Relaxed),
+                ),
+            ));
         }
 
         self.rebuild_bind_groups(device);
@@ -259,44 +242,36 @@ impl ObamifyApp {
         let device = &rs.device;
         let size = (DEFAULT_RESOLUTION, DEFAULT_RESOLUTION);
         egui_extras::install_image_loaders(&cc.egui_ctx);
+        cc.egui_ctx.style_mut(|style| {
+            style.spacing.button_padding = egui::vec2(8.0, 4.0);
+            style.spacing.interact_size.y = 24.0;
+            style.visuals.weak_text_alpha = 0.78;
+        });
 
-        // get all folders in ../presets
-        let presets: Vec<Preset> = if let Some(storage) = cc.storage {
-            eframe::get_value(storage, "presets").unwrap_or(get_presets())
-        } else {
-            get_presets()
-        };
-
-        let has_obamified_once = if let Some(storage) = cc.storage {
-            eframe::get_value::<bool>(storage, "has_obamified_once").unwrap_or(false)
-        } else {
-            false
-        };
+        let presets = cc
+            .storage
+            .and_then(|storage| eframe::get_value::<Vec<Preset>>(storage, "presets"))
+            .map(|mut presets| {
+                presets.retain(Preset::is_valid);
+                presets
+            })
+            .filter(|presets| !presets.is_empty())
+            .unwrap_or_else(get_presets);
 
         #[cfg(target_arch = "wasm32")]
         let random_preset = (js_sys::Math::random() * (presets.len() as f64)) as usize;
 
         #[cfg(not(target_arch = "wasm32"))]
         let random_preset = frand::Rand::with_seed(
-            std::time::SystemTime::now().elapsed().unwrap().as_nanos() as u64,
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos() as u64,
         )
         .gen_range(0..presets.len() as u64) as usize;
 
         let (seed_count, seeds, colors, sim) =
             morph_sim::init_image(size.0, presets[random_preset].clone());
-
-        // === Buffers ===
-        let seed_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("seeds"),
-            contents: bytemuck::cast_slice(&seeds),
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-        });
-
-        let color_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("colors"),
-            contents: bytemuck::cast_slice(&colors),
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-        });
 
         // Create textures for WebGL compatibility (no storage buffers in shaders)
         let (seed_tex, seed_tex_view) =
@@ -316,17 +291,7 @@ impl ObamifyApp {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
 
-        let params_jfa = ParamsJfa {
-            width: size.0,
-            height: size.1,
-            step: 1,
-            _pad: 0,
-        };
-        let params_jfa_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("params_jfa"),
-            contents: bytemuck::bytes_of(&params_jfa),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        });
+        let params_jfa_buf = Self::jump_params(device, size);
 
         // === Textures ===
         let (ids_a, ids_a_view) = Self::make_ids_texture(device, size, Some("ids_a"));
@@ -334,11 +299,6 @@ impl ObamifyApp {
         let (color_tex, color_view) = Self::make_color_texture(device, size, Some("color"));
 
         // === Pipelines ===
-        let clear_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("bgl_clear"),
-            entries: &[],
-        });
-
         let seed_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("bgl_seed_splat"),
             entries: &[
@@ -407,7 +367,7 @@ impl ObamifyApp {
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
+                        has_dynamic_offset: true,
                         min_binding_size: NonZeroU64::new(std::mem::size_of::<ParamsJfa>() as u64),
                     },
                     count: None,
@@ -487,10 +447,6 @@ impl ObamifyApp {
         });
 
         // Shader modules
-        let clear_sm = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("clear.wgsl"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/clear.wgsl").into()),
-        });
         let seed_sm = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("seed_splat.wgsl"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders/seed.wgsl").into()),
@@ -505,41 +461,6 @@ impl ObamifyApp {
         });
 
         // Pipelines
-        let clear_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("clear_pipeline"),
-            layout: Some(
-                &device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                    label: Some("pl_clear"),
-                    bind_group_layouts: &[&clear_bgl],
-                    push_constant_ranges: &[],
-                }),
-            ),
-            vertex: wgpu::VertexState {
-                module: &clear_sm,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &clear_sm,
-                entry_point: Some("fs_main"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba8Unorm,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                ..Default::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview: None,
-            cache: None,
-        });
-
         let seed_splat_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("seed_splat_pipeline"),
             layout: Some(
@@ -646,17 +567,6 @@ impl ObamifyApp {
         });
 
         // Bind groups
-        let clear_bg_a = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("bg_clear_a"),
-            layout: &clear_bgl,
-            entries: &[],
-        });
-        let clear_bg_b = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("bg_clear_b"),
-            layout: &clear_bgl,
-            entries: &[],
-        });
-
         let seed_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("bg_seed_splat"),
             layout: &seed_bgl,
@@ -690,7 +600,7 @@ impl ObamifyApp {
                 },
                 wgpu::BindGroupEntry {
                     binding: 3,
-                    resource: params_jfa_buf.as_entire_binding(),
+                    resource: Self::jump_binding(&params_jfa_buf),
                 },
             ],
         });
@@ -713,7 +623,7 @@ impl ObamifyApp {
                 },
                 wgpu::BindGroupEntry {
                     binding: 3,
-                    resource: params_jfa_buf.as_entire_binding(),
+                    resource: Self::jump_binding(&params_jfa_buf),
                 },
             ],
         });
@@ -724,7 +634,13 @@ impl ObamifyApp {
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&ids_a_view), // will point to the final ids
+                    resource: wgpu::BindingResource::TextureView(
+                        if Self::pass_count(size) % 2 == 1 {
+                            &ids_b_view
+                        } else {
+                            &ids_a_view
+                        },
+                    ),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
@@ -745,8 +661,17 @@ impl ObamifyApp {
             ],
         });
 
-        #[cfg(not(target_arch = "wasm32"))]
-        let (progress_tx, progress_rx) = mpsc::sync_channel::<ProgressMsg>(1);
+        let mut gif_recorder = gif_recorder::GifRecorder::new();
+        if let Some(settings) = cc
+            .storage
+            .and_then(|s| eframe::get_value::<gif_recorder::GifSettings>(s, "gif_settings"))
+        {
+            gif_recorder.settings = settings.normalized();
+        }
+        let mut gui = gui::GuiState::default(presets, random_preset);
+        if let Some(mode) = cc.storage.and_then(|s| eframe::get_value(s, "algorithm")) {
+            gui.algorithm = mode;
+        }
 
         Self {
             size,
@@ -759,8 +684,8 @@ impl ObamifyApp {
                 calculate::drawing_process::PixelData::init_canvas(0),
             )),
             egui_tex_id: None,
-            seed_buf,
-            color_buf,
+            render_dirty: true,
+            texture_changed: true,
             sim,
             params_common_buf,
             params_jfa_buf,
@@ -774,173 +699,105 @@ impl ObamifyApp {
             ids_b_view,
             color_tex,
             color_view,
-            clear_pipeline,
             seed_splat_pipeline,
             jfa_pipeline,
             shade_pipeline,
-            clear_bgl,
             seed_bgl,
             jfa_bgl,
             shade_bgl,
             nearest_sampler,
-            clear_bg_a,
-            clear_bg_b,
             seed_bg,
             jfa_bg_a_to_b,
             jfa_bg_b_to_a,
             shade_bg,
-            //prev_frame_time: std::time::Instant::now(),
+            job: None,
             #[cfg(not(target_arch = "wasm32"))]
-            progress_tx,
-            #[cfg(not(target_arch = "wasm32"))]
-            progress_rx,
-            gif_recorder: gif_recorder::GifRecorder::new(),
+            drawing_rx: None,
+            gif_recorder,
             preview_image: None,
             #[cfg(not(target_arch = "wasm32"))]
             stroke_count: 0,
-            gui: gui::GuiState::default(presets, random_preset, has_obamified_once),
-            frame_count: 0,
+            gui,
+            #[cfg(not(target_arch = "wasm32"))]
+            frame_count: Arc::new(AtomicU32::new(0)),
             #[cfg(not(target_arch = "wasm32"))]
             current_drawing_id: Arc::new(AtomicU32::new(0)),
-            #[cfg(target_arch = "wasm32")]
-            worker: None,
-            #[cfg(target_arch = "wasm32")]
-            inbox: Vec::new(),
             current_filter_mode: wgpu::FilterMode::Linear,
 
             reverse: false,
         }
     }
 
-    pub fn get_latest_msg(&mut self) -> Option<ProgressMsg> {
-        #[cfg(target_arch = "wasm32")]
-        {
-            self.inbox.pop()
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            match self.progress_rx.try_recv() {
-                Ok(msg) => Some(msg),
-                Err(mpsc::TryRecvError::Empty) => None,
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    eprintln!("progress channel disconnected");
-                    None
-                }
+    // Pack the final partial row separately so arbitrary grid sizes require no
+    // per-frame padding allocation. All full rows are uploaded in a single call.
+    fn upload_table<T: Pod>(queue: &wgpu::Queue, texture: &wgpu::Texture, data: &[T]) {
+        let width = texture.width() as usize;
+        let rows = data.len() / width;
+        let (full, tail) = data.split_at(rows * width);
+        for (src, w, h, y) in [(full, width, rows, 0), (tail, tail.len(), 1, rows)] {
+            if src.is_empty() {
+                continue;
             }
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d {
+                        x: 0,
+                        y: y as u32,
+                        z: 0,
+                    },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                bytemuck::cast_slice(src),
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some((w * std::mem::size_of::<T>()) as u32),
+                    rows_per_image: None,
+                },
+                wgpu::Extent3d {
+                    width: w as u32,
+                    height: h as u32,
+                    depth_or_array_layers: 1,
+                },
+            );
         }
     }
 
-    #[cfg(target_arch = "wasm32")]
-    fn ensure_worker(&mut self, _ctx: &egui::Context) {
-        if self.worker.is_some() {
-            return;
-        }
-
-        let worker = {
-            let wasm_script_src = js_sys::Reflect::get(
-                &js_sys::global(),
-                &JsValue::from_str("__wbindgen_script_src"),
-            )
-            .ok()
-            .and_then(|v| v.as_string())
-            .and_then(|url| url.rsplit('/').next().map(|s| format!("./{}", s)))
-            .unwrap_or_else(|| {
-                // Fallback: parse from Error stack trace to find obamify-{hash}.js
-                let error = js_sys::Error::new("stack trace");
-                if let Ok(stack_val) = js_sys::Reflect::get(&error, &JsValue::from_str("stack")) {
-                    if let Some(stack) = stack_val.as_string() {
-                        // Look for obamify-{hash}.js in the stack
-                        if let Some(start) = stack.find("obamify-") {
-                            let rest = &stack[start..];
-                            if let Some(end) = rest.find(".js") {
-                                let filename = &rest[..end + 3];
-                                return format!("./{}", filename);
-                            }
-                        }
-                    }
-                }
-
-                String::from("./obamify.js")
-            });
-
-            // Use worker.js and pass the script name as a query parameter
-            let worker_url = format!("./worker.js?script={}", wasm_script_src);
-
-            let opts = WorkerOptions::new();
-            opts.set_type(WorkerType::Module);
-            let w = Worker::new_with_options(&worker_url, &opts).expect("worker");
-
-            // ---- onerror: may be ErrorEvent OR a generic Event/JsValue ----
-            let onerror = Closure::wrap(Box::new(move |e: JsValue| {
-                if let Some(err) = e.dyn_ref::<web_sys::ErrorEvent>() {
-                    // Safe: has .message()
-                    web_sys::console::error_2(&"worker error:".into(), &err.message().into());
-                    // (Optional) filenames/lineno may be empty on module workers:
-                    // web_sys::console::error_3(&"at".into(), &err.filename().into(), &err.lineno().into());
-                } else if let Some(ev) = e.dyn_ref::<web_sys::Event>() {
-                    // No message property
-                    let ty = ev.type_();
-                    web_sys::console::error_2(&"worker error (generic Event):".into(), &ty.into());
-                } else {
-                    // Something else (could even be undefined/null)
-                    web_sys::console::error_1(&JsValue::from_str(&format!(
-                        "worker error (unknown): {:?}",
-                        js_sys::JSON::stringify(&e).ok()
-                    )));
-                }
-            }) as Box<dyn FnMut(JsValue)>);
-            // set_onerror takes a Function; unchecked_ref is fine here
-            w.set_onerror(Some(onerror.as_ref().unchecked_ref()));
-            onerror.forget();
-
-            // ---- onmessageerror: data failed to deserialize ----
-            let onmsgerr = Closure::wrap(Box::new(move |e: JsValue| {
-                if let Some(me) = e.dyn_ref::<web_sys::MessageEvent>() {
-                    web_sys::console::error_2(&"worker messageerror; data:".into(), &me.data());
-                } else {
-                    web_sys::console::error_1(&"worker messageerror (unknown payload)".into());
-                }
-            }) as Box<dyn FnMut(JsValue)>);
-            // Older web-sys may not have set_onmessageerror; ignore if missing
-            #[allow(unused_must_use)]
-            {
-                w.set_onmessageerror(Some(onmsgerr.as_ref().unchecked_ref()));
-            }
-            onmsgerr.forget();
-
-            w
-        };
-
-        //web_sys::console::log_1(&"worker created".into());
-
-        // Receive progress messages
-        {
-            let inbox_ptr: *mut Vec<ProgressMsg> = &mut self.inbox;
-            let onmessage = Closure::wrap(Box::new(move |e: web_sys::MessageEvent| {
-                if let Ok(msg) = serde_wasm_bindgen::from_value::<ProgressMsg>(e.data()) {
-                    // SAFETY: single-threaded; worker posts to main thread
-                    unsafe {
-                        (*inbox_ptr).push(msg);
-                    }
-                }
-            }) as Box<dyn FnMut(_)>);
-            worker.set_onmessage(Some(onmessage.as_ref().unchecked_ref()));
-            onmessage.forget();
-        }
-
-        self.worker = Some(worker);
+    fn pass_count(size: (u32, u32)) -> u32 {
+        size.0.max(size.1).next_power_of_two().ilog2()
     }
 
-    #[cfg(target_arch = "wasm32")]
-    fn start_job(&mut self, src: UnprocessedPreset, settings: GenerationSettings) {
-        if let Some(w) = &self.worker {
-            let req = calculate::worker::WorkerReq::Process {
-                source: src,
-                settings,
+    // One immutable, aligned uniform per jump distance. The encoder selects
+    // the correct record via a dynamic offset, even on WebGL2.
+    fn jump_params(device: &wgpu::Device, size: (u32, u32)) -> wgpu::Buffer {
+        let stride = device.limits().min_uniform_buffer_offset_alignment as usize;
+        let count = Self::pass_count(size);
+        let mut bytes = vec![0; stride * count as usize];
+        for i in 0..count {
+            let params = ParamsJfa {
+                width: size.0,
+                height: size.1,
+                step: 1 << (count - i - 1),
+                _pad: 0,
             };
-            let v = serde_wasm_bindgen::to_value(&req).unwrap();
-            w.post_message(&v).unwrap();
+            let pos = i as usize * stride;
+            bytes[pos..pos + std::mem::size_of::<ParamsJfa>()]
+                .copy_from_slice(bytemuck::bytes_of(&params));
         }
+        device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("jump distances"),
+            contents: &bytes,
+            usage: wgpu::BufferUsages::UNIFORM,
+        })
+    }
+
+    fn jump_binding(buffer: &wgpu::Buffer) -> wgpu::BindingResource<'_> {
+        wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+            buffer,
+            offset: 0,
+            size: NonZeroU64::new(std::mem::size_of::<ParamsJfa>() as u64),
+        })
     }
 
     fn make_ids_texture(
@@ -1028,67 +885,10 @@ impl ObamifyApp {
             view_formats: &[],
         });
 
-        // Upload seed data to texture (packed in 2D)
-        let mut data = vec![0.0f32; (TEX_WIDTH * tex_height * 2) as usize];
-        for (i, seed) in seeds.iter().enumerate() {
-            data[i * 2] = seed.xy[0];
-            data[i * 2 + 1] = seed.xy[1];
-        }
-
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &tex,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            bytemuck::cast_slice(&data),
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(TEX_WIDTH * 8), // 2 floats * 4 bytes per pixel
-                rows_per_image: Some(tex_height),
-            },
-            wgpu::Extent3d {
-                width: TEX_WIDTH,
-                height: tex_height,
-                depth_or_array_layers: 1,
-            },
-        );
+        Self::upload_table(queue, &tex, seeds);
 
         let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
         (tex, view)
-    }
-
-    fn update_seed_texture_data(&self, queue: &wgpu::Queue, seeds: &[SeedPos]) {
-        // Update seed texture data without recreating the texture
-        const TEX_WIDTH: u32 = 1024;
-        let tex_height = self.seed_count.div_ceil(TEX_WIDTH);
-
-        let mut data = vec![0.0f32; (TEX_WIDTH * tex_height * 2) as usize];
-        for (i, seed) in seeds.iter().enumerate() {
-            data[i * 2] = seed.xy[0];
-            data[i * 2 + 1] = seed.xy[1];
-        }
-
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &self.seed_tex,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            bytemuck::cast_slice(&data),
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(TEX_WIDTH * 8), // 2 floats * 4 bytes per pixel
-                rows_per_image: Some(tex_height),
-            },
-            wgpu::Extent3d {
-                width: TEX_WIDTH,
-                height: tex_height,
-                depth_or_array_layers: 1,
-            },
-        );
     }
 
     fn make_color_lookup_texture(
@@ -1116,34 +916,7 @@ impl ObamifyApp {
             view_formats: &[],
         });
 
-        // Upload color data to texture (packed in 2D)
-        let mut data = vec![0.0f32; (TEX_WIDTH * tex_height * 4) as usize];
-        for (i, color) in colors.iter().enumerate() {
-            data[i * 4] = color.rgba[0];
-            data[i * 4 + 1] = color.rgba[1];
-            data[i * 4 + 2] = color.rgba[2];
-            data[i * 4 + 3] = color.rgba[3];
-        }
-
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &tex,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            bytemuck::cast_slice(&data),
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(TEX_WIDTH * 16), // 4 floats * 4 bytes per pixel
-                rows_per_image: Some(tex_height),
-            },
-            wgpu::Extent3d {
-                width: TEX_WIDTH,
-                height: tex_height,
-                depth_or_array_layers: 1,
-            },
-        );
+        Self::upload_table(queue, &tex, colors);
 
         let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
         (tex, view)
@@ -1154,29 +927,29 @@ impl ObamifyApp {
         rs: &egui_wgpu::RenderState,
         filter_mode: wgpu::FilterMode,
     ) {
-        if self.egui_tex_id.is_none() || self.current_filter_mode != filter_mode {
-            let id = rs.renderer.write().register_native_texture(
-                &rs.device,
-                &self.color_view,
-                filter_mode,
-            );
-            self.egui_tex_id = Some(id);
+        if self.texture_changed || self.current_filter_mode != filter_mode {
+            let mut renderer = rs.renderer.write();
+            if let Some(id) = self.egui_tex_id {
+                renderer.update_egui_texture_from_wgpu_texture(
+                    &rs.device,
+                    &self.color_view,
+                    filter_mode,
+                    id,
+                );
+            } else {
+                self.egui_tex_id = Some(renderer.register_native_texture(
+                    &rs.device,
+                    &self.color_view,
+                    filter_mode,
+                ));
+            }
+            self.texture_changed = false;
             self.current_filter_mode = filter_mode;
         }
     }
 
     fn rebuild_bind_groups(&mut self, device: &wgpu::Device) {
         // Rebuild any BGs that reference texture views
-        self.clear_bg_a = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("bg_clear_a"),
-            layout: &self.clear_bgl,
-            entries: &[],
-        });
-        self.clear_bg_b = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("bg_clear_b"),
-            layout: &self.clear_bgl,
-            entries: &[],
-        });
         self.seed_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("bg_seed_splat"),
             layout: &self.seed_bgl,
@@ -1209,7 +982,7 @@ impl ObamifyApp {
                 },
                 wgpu::BindGroupEntry {
                     binding: 3,
-                    resource: self.params_jfa_buf.as_entire_binding(),
+                    resource: Self::jump_binding(&self.params_jfa_buf),
                 },
             ],
         });
@@ -1231,7 +1004,7 @@ impl ObamifyApp {
                 },
                 wgpu::BindGroupEntry {
                     binding: 3,
-                    resource: self.params_jfa_buf.as_entire_binding(),
+                    resource: Self::jump_binding(&self.params_jfa_buf),
                 },
             ],
         });
@@ -1241,7 +1014,13 @@ impl ObamifyApp {
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&self.ids_a_view),
+                    resource: wgpu::BindingResource::TextureView(
+                        if Self::pass_count(self.size) % 2 == 1 {
+                            &self.ids_b_view
+                        } else {
+                            &self.ids_a_view
+                        },
+                    ),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
@@ -1263,7 +1042,14 @@ impl ObamifyApp {
         });
     }
 
-    fn resize_textures(&mut self, device: &wgpu::Device, new_size: (u32, u32), rebuild_bg: bool) {
+    // Only used when entering/leaving export. Reinitialize the simulation
+    // and all bind groups atomically for the new render target.
+    fn resize_textures(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        new_size: (u32, u32),
+    ) {
         self.size = new_size;
         // Recreate textures
         let (ids_a, ids_a_view) = Self::make_ids_texture(device, self.size, Some("ids_a"));
@@ -1276,37 +1062,9 @@ impl ObamifyApp {
         self.color_tex = color_tex;
         self.color_view = color_view;
 
-        // Update params_common
-        let params_common = ParamsCommon {
-            width: self.size.0,
-            height: self.size.1,
-            n_seeds: self.seed_count,
-            _pad: 0,
-        };
-        self.params_common_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("params_common"),
-            contents: bytemuck::bytes_of(&params_common),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        });
-
-        let params_jfa = ParamsJfa {
-            width: self.size.0,
-            height: self.size.1,
-            step: 1,
-            _pad: 0,
-        };
-
-        self.params_jfa_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("params_jfa"),
-            contents: bytemuck::bytes_of(&params_jfa),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        });
-        if rebuild_bg {
-            self.rebuild_bind_groups(device);
-        }
-
-        // Force re-registering the egui texture
-        self.egui_tex_id = None;
+        self.params_jfa_buf = Self::jump_params(device, new_size);
+        self.texture_changed = true;
+        self.reset_sim(device, queue);
     }
 
     fn run_gpu(&mut self, rs: &egui_wgpu::RenderState) {
@@ -1317,28 +1075,7 @@ impl ObamifyApp {
             label: Some("voronoi_jfa_encoder"),
         });
 
-        // 1) Clear ID texture A (where we'll splat seeds)
-        {
-            let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("clear_ids_a"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &self.ids_a_view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::WHITE),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-            });
-            rpass.set_pipeline(&self.clear_pipeline);
-            rpass.set_bind_group(0, &self.clear_bg_a, &[]);
-            rpass.draw(0..4, 0..1);
-        }
-
-        // 2) Seed splat into A
+        // Clear and splat seeds in a single pass.
         {
             let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("seed_splat"),
@@ -1346,7 +1083,7 @@ impl ObamifyApp {
                     view: &self.ids_a_view,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
+                        load: wgpu::LoadOp::Clear(wgpu::Color::WHITE),
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -1361,156 +1098,22 @@ impl ObamifyApp {
 
         // 3) JFA passes, ping-pong A<->B
 
-        let max_dim = self.size.0.max(self.size.1);
-        let mut step = 1u32;
-        while step < max_dim {
-            step <<= 1;
-        }
-        step >>= 1;
-
-        let mut flip = false;
-        let mut is_first_jfa_pass = true;
-        while step >= 1 {
-            let pj = ParamsJfa {
-                width: self.size.0,
-                height: self.size.1,
-                step,
-                _pad: 0,
-            };
-            let staging = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("params_jfa_staging"),
-                contents: bytemuck::bytes_of(&pj),
-                usage: wgpu::BufferUsages::COPY_SRC,
-            });
-            encoder.copy_buffer_to_buffer(
-                &staging,
-                0,
-                &self.params_jfa_buf,
-                0,
-                std::mem::size_of::<ParamsJfa>() as u64,
-            );
-            {
-                // On first pass writing to B, clear it. After that, always load previous content.
-                let load_op = if is_first_jfa_pass && !flip {
-                    wgpu::LoadOp::Clear(wgpu::Color::WHITE)
-                } else {
-                    wgpu::LoadOp::Load
-                };
-
-                let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("jfa_step"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: if !flip {
-                            &self.ids_b_view
-                        } else {
-                            &self.ids_a_view
-                        },
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: load_op,
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                });
-                rpass.set_pipeline(&self.jfa_pipeline);
-                rpass.set_bind_group(
-                    0,
-                    if !flip {
-                        &self.jfa_bg_a_to_b
-                    } else {
-                        &self.jfa_bg_b_to_a
-                    },
-                    &[],
-                );
-                rpass.draw(0..4, 0..1);
-            }
-            is_first_jfa_pass = false;
-            flip = !flip;
-            step >>= 1;
-        }
-
-        // if self.refined {
-        //     for _ in 0..2 {
-        //         let pj = ParamsJfa {
-        //             width: self.size.0,
-        //             height: self.size.1,
-        //             step: 1,
-        //             _pad: 0,
-        //         };
-        //         let staging = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        //             label: Some("params_jfa_staging"),
-        //             contents: bytemuck::bytes_of(&pj),
-        //             usage: wgpu::BufferUsages::COPY_SRC,
-        //         });
-        //         encoder.copy_buffer_to_buffer(
-        //             &staging,
-        //             0,
-        //             &self.params_jfa_buf,
-        //             0,
-        //             std::mem::size_of::<ParamsJfa>() as u64,
-        //         );
-        //         {
-        //             let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-        //                 label: Some("jfa_step"),
-        //                 timestamp_writes: None,
-        //             });
-        //             cpass.set_pipeline(&self.jfa_pipeline);
-        //             cpass.set_bind_group(
-        //                 0,
-        //                 if !flip {
-        //                     &self.jfa_bg_a_to_b
-        //                 } else {
-        //                     &self.jfa_bg_b_to_a
-        //                 },
-        //                 &[],
-        //             );
-        //             cpass.dispatch_workgroups(groups_x, groups_y, 1);
-        //         }
-        //         flip = !flip;
-        //     }
-        // }
-
-        // 4) Shade to color (the final IDs are in A if flip is true, else in B).
-        // Our shade BG was built with ids_a_view at binding 0. If the last write ended in B,
-        // we temporarily rebind with B for this dispatch.
-        let shade_with_b = flip; // if true, IDs live in B
-        if shade_with_b {
-            let tmp_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("bg_shade_tmp_b"),
-                layout: &self.shade_bgl,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(&self.ids_b_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::Sampler(&self.nearest_sampler),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::TextureView(&self.seed_tex_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: wgpu::BindingResource::TextureView(&self.color_lookup_tex_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: self.params_common_buf.as_entire_binding(),
-                    },
-                ],
-            });
+        let stride = device.limits().min_uniform_buffer_offset_alignment;
+        for pass in 0..Self::pass_count(self.size) {
+            let flip = pass % 2 == 1;
+            // Each pass fully overwrites its output.
+            let load_op = wgpu::LoadOp::Clear(wgpu::Color::WHITE);
             let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("shade"),
+                label: Some("jfa_step"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &self.color_view,
+                    view: if !flip {
+                        &self.ids_b_view
+                    } else {
+                        &self.ids_a_view
+                    },
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        load: load_op,
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -1518,10 +1121,20 @@ impl ObamifyApp {
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
-            rpass.set_pipeline(&self.shade_pipeline);
-            rpass.set_bind_group(0, &tmp_bg, &[]);
+            rpass.set_pipeline(&self.jfa_pipeline);
+            rpass.set_bind_group(
+                0,
+                if !flip {
+                    &self.jfa_bg_a_to_b
+                } else {
+                    &self.jfa_bg_b_to_a
+                },
+                &[pass * stride],
+            );
             rpass.draw(0..4, 0..1);
-        } else {
+        }
+        // The final ID texture depends only on resolution and is bound on resize.
+        {
             let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("shade"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1548,8 +1161,7 @@ impl ObamifyApp {
     fn stop_recording_gif(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
         self.gif_recorder.stop();
         self.gui.animate = false;
-        self.resize_textures(device, (DEFAULT_RESOLUTION, DEFAULT_RESOLUTION), false);
-        self.reset_sim(device, queue);
+        self.resize_textures(device, queue, (DEFAULT_RESOLUTION, DEFAULT_RESOLUTION));
     }
 
     fn reset_sim(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
@@ -1566,7 +1178,6 @@ impl ObamifyApp {
         &mut self,
         last_mouse_pos: Option<(f32, f32)>,
         mousepos: (f32, f32),
-        device: &wgpu::Device,
         queue: &wgpu::Queue,
     ) {
         let stroke_id = if last_mouse_pos.is_some() {
@@ -1575,6 +1186,9 @@ impl ObamifyApp {
             self.stroke_count += 1;
             self.stroke_count
         };
+        let mut colors = self.colors.write().unwrap();
+        let mut metadata = self.pixeldata.write().unwrap();
+        let frame = self.frame_count.load(std::sync::atomic::Ordering::Relaxed);
         for (i, seedpos) in self.seeds.iter().enumerate() {
             let sx = seedpos.xy[0];
             let sy = seedpos.xy[1];
@@ -1604,7 +1218,6 @@ impl ObamifyApp {
                 let alpha =
                     ((thickness + transition - dist) / transition).clamp(0.0, 1.0) * color[3];
                 let blend = |c1: f32, c2: f32, a: f32| (1.0 - a) * c1 + a * c2;
-                let mut colors = self.colors.write().unwrap();
                 (*colors)[i].rgba[0] = blend((*colors)[i].rgba[0], color[0], alpha);
                 (*colors)[i].rgba[1] = blend((*colors)[i].rgba[1], color[1], alpha);
                 (*colors)[i].rgba[2] = blend((*colors)[i].rgba[2], color[2], alpha);
@@ -1612,61 +1225,25 @@ impl ObamifyApp {
                 self.sim.cells[i].set_age(0);
                 self.sim.cells[i].set_dst_force(0.05 + (stroke_id as f32 * 0.004).sqrt());
                 self.sim.cells[i].set_stroke_id(stroke_id);
-                self.pixeldata.write().unwrap()[i] = calculate::drawing_process::PixelData {
+                metadata[i] = calculate::drawing_process::PixelData {
                     stroke_id,
-                    last_edited: self.frame_count,
+                    last_edited: frame,
                 };
 
                 //self.colors[i].rgba = [0.0, 0.0, 0.0, 1.0];
             }
         }
 
-        // Update the color lookup texture with modified colors
-        const TEX_WIDTH: u32 = 1024;
-        let tex_height = self.seed_count.div_ceil(TEX_WIDTH);
-
-        let colors = self.colors.read().unwrap();
-        let mut data = vec![0.0f32; (TEX_WIDTH * tex_height * 4) as usize];
-        for (i, color) in colors.iter().enumerate() {
-            data[i * 4] = color.rgba[0];
-            data[i * 4 + 1] = color.rgba[1];
-            data[i * 4 + 2] = color.rgba[2];
-            data[i * 4 + 3] = color.rgba[3];
-        }
-
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &self.color_lookup_tex,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            bytemuck::cast_slice(&data),
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(TEX_WIDTH * 16), // 4 floats * 4 bytes per pixel
-                rows_per_image: Some(tex_height),
-            },
-            wgpu::Extent3d {
-                width: TEX_WIDTH,
-                height: tex_height,
-                depth_or_array_layers: 1,
-            },
-        );
-
-        // Keep the buffer for backward compatibility if needed elsewhere
-        self.color_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("colors"),
-            contents: bytemuck::cast_slice(&*colors),
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-        });
+        drop(metadata);
+        Self::upload_table(queue, &self.color_lookup_tex, &colors);
+        self.gui.animate = true;
+        self.render_dirty = true;
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     fn handle_drawing(
         &mut self,
         ctx: &egui::Context,
-        device: &wgpu::Device,
         queue: &wgpu::Queue,
         ui: &mut egui::Ui,
         aspect: f32,
@@ -1689,7 +1266,7 @@ impl ObamifyApp {
                     && img_y < self.size.1 as f32
                     && ctx.input(|i| i.pointer.button_down(egui::PointerButton::Primary))
                 {
-                    self.draw(self.gui.last_mouse_pos, (img_x, img_y), device, queue);
+                    self.draw(self.gui.last_mouse_pos, (img_x, img_y), queue);
                     self.gui.last_mouse_pos = Some((img_x, img_y));
                 } else {
                     self.gui.last_mouse_pos = None;
@@ -1704,9 +1281,12 @@ impl ObamifyApp {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn init_canvas(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        self.stop_drawing();
+        self.gui.last_mouse_pos = None;
+        self.stroke_count = 0;
         let blank = image::load_from_memory(include_bytes!("./app/calculate/blank.png"))
             .unwrap()
-            .to_rgba8();
+            .to_rgb8();
 
         let settings = GenerationSettings::default(Uuid::new_v4(), "canvas".to_string());
         let source = UnprocessedPreset {
@@ -1718,17 +1298,14 @@ impl ObamifyApp {
         self.canvas_sim(device, queue, &source);
         self.gui.animate = true;
 
-        self.current_drawing_id
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.drawing_rx = Some(rx);
         std::thread::spawn({
-            let tx = self.progress_tx.clone();
             let colors = Arc::clone(&self.colors);
             let pixel_data = Arc::clone(&self.pixeldata);
-            let frame_count = self.frame_count;
+            let frame_count = self.frame_count.clone();
             let current_id = self.current_drawing_id.clone();
             let my_id = current_id.load(std::sync::atomic::Ordering::SeqCst);
-            let source = source.clone();
             move || {
                 let result = calculate::drawing_process::drawing_process_genetic(
                     source,
@@ -1748,6 +1325,20 @@ impl ObamifyApp {
                 }
             }
         });
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn stop_drawing(&mut self) {
+        self.current_drawing_id
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.drawing_rx = None;
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for ObamifyApp {
+    fn drop(&mut self) {
+        self.stop_drawing();
     }
 }
 

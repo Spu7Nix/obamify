@@ -1,16 +1,17 @@
 #[cfg(not(target_arch = "wasm32"))]
 use super::DRAWING_ALPHA;
 
+#[cfg(not(target_arch = "wasm32"))]
 use super::GuiMode;
 use super::ObamifyApp;
-use crate::app::DEFAULT_RESOLUTION;
+use super::gif_recorder::{GIF_MAX_MIB, GIF_RESOLUTIONS};
+#[cfg(not(target_arch = "wasm32"))]
 use crate::app::calculate;
 use crate::app::calculate::ProgressMsg;
+use crate::app::calculate::util::Algorithm;
 use crate::app::calculate::util::CropScale;
 use crate::app::calculate::util::GenerationSettings;
 use crate::app::calculate::util::SourceImg;
-use crate::app::gif_recorder::GIF_FRAMERATE;
-use crate::app::gif_recorder::GIF_RESOLUTION;
 use crate::app::gif_recorder::GifStatus;
 use crate::app::preset::Preset;
 use crate::app::preset::UnprocessedPreset;
@@ -20,21 +21,23 @@ use egui::Color32;
 use egui::Modal;
 use egui::TextureHandle;
 use egui::Window;
-use image::buffer::ConvertBuffer;
 use image::imageops;
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::Ordering;
 use uuid::Uuid;
+mod options;
 
-// #[cfg(not(target_arch = "wasm32"))]
-// use std::thread as wasm_thread;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "gui_tests.rs"]
+mod tests;
 
 #[derive(Default)]
 struct GuiImageCache {
     source_preview: Option<egui::TextureHandle>,
     target_preview: Option<egui::TextureHandle>,
     overlap_preview: Option<egui::TextureHandle>,
+    raw_target: Option<SourceImg>,
+    crops: Option<(CropScale, CropScale)>,
 }
 
 pub(crate) struct GuiState {
@@ -42,52 +45,58 @@ pub(crate) struct GuiState {
     pub last_mouse_pos: Option<(f32, f32)>,
     #[cfg(not(target_arch = "wasm32"))]
     pub drawing_color: [f32; 4],
+    #[cfg(not(target_arch = "wasm32"))]
     mode: GuiMode,
     pub animate: bool,
-    //pub fps_text: String,
     show_progress_modal: Option<Uuid>,
     last_progress: f32,
-    process_cancelled: Arc<AtomicBool>,
-    //pub currently_processing: Option<Preset>,
+    pub algorithm: Algorithm,
+    last_run: Option<String>,
+    fallback: Option<String>,
+    export_dialog: bool,
+    steps_remaining: u32,
+    #[cfg(target_arch = "wasm32")]
+    pending_image: Option<std::sync::mpsc::Receiver<PendingImage>>,
     pub presets: Vec<Preset>,
-    //pub current_settings: GenerationSettings,
+
     configuring_generation: Option<(SourceImg, GenerationSettings, GuiImageCache)>,
     saved_config: Option<(SourceImg, GenerationSettings)>,
     pub current_preset: usize,
     error_message: Option<String>,
-
-    has_obamified_once: bool,
 }
 
 impl GuiState {
-    pub fn default(
-        presets: Vec<Preset>,
-        current_preset: usize,
-        has_obamified_once: bool,
-    ) -> GuiState {
+    pub fn default(presets: Vec<Preset>, current_preset: usize) -> GuiState {
         GuiState {
             animate: true,
-            //fps_text: String::new(),
             presets,
+            #[cfg(not(target_arch = "wasm32"))]
             mode: GuiMode::Transform,
             show_progress_modal: None,
             last_progress: 0.0,
-            process_cancelled: Arc::new(AtomicBool::new(false)),
+            algorithm: Algorithm::MODES[0],
+            last_run: None,
+            fallback: None,
+            export_dialog: false,
+            steps_remaining: 0,
+            #[cfg(target_arch = "wasm32")]
+            pending_image: None,
             #[cfg(not(target_arch = "wasm32"))]
             last_mouse_pos: None,
             #[cfg(not(target_arch = "wasm32"))]
             drawing_color: [0.0, 0.0, 0.0, DRAWING_ALPHA],
-            //currently_processing: None,
-            //current_settings: GenerationSettings::default(),
+
             configuring_generation: None,
             saved_config: None,
             current_preset,
             error_message: None,
-            has_obamified_once,
         }
     }
 
     fn show_progress_modal(&mut self, id: Uuid) {
+        self.last_progress = 0.0;
+        self.fallback = None;
+        self.last_run = None;
         self.show_progress_modal = Some(id);
         #[cfg(target_arch = "wasm32")]
         hide_icons();
@@ -134,10 +143,301 @@ fn hide_icons() {
     }
 }
 
+#[cfg(target_arch = "wasm32")]
+type PendingImage = Box<dyn FnOnce(&mut ObamifyApp)>;
+
+impl ObamifyApp {
+    fn finish_job(&mut self) {
+        self.job = None;
+        self.preview_image = None;
+        self.gui.hide_progress_modal();
+    }
+
+    fn poll_generation(&mut self, ctx: &egui::Context, rs: &egui_wgpu::RenderState) {
+        let Some(job) = self.job.as_ref() else { return };
+        for msg in job.drain() {
+            match msg {
+                ProgressMsg::Done(preset) => {
+                    self.finish_job();
+                    if !preset.is_valid() {
+                        self.gui
+                            .show_error("The solver returned an invalid assignment.".into());
+                        break;
+                    }
+                    let index = self.gui.presets.len();
+                    self.change_sim(&rs.device, &rs.queue, preset.clone(), index);
+                    self.gui.presets.push(preset);
+                    self.gui.animate = true;
+
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if matches!(
+                        self.gui.algorithm,
+                        Algorithm::GpuFast | Algorithm::GpuQuality
+                    ) && self.gui.fallback.is_none()
+                    {
+                        if let Some(adapter) = calculate::adapter_name() {
+                            self.gui.last_run =
+                                Some(format!("{} · {adapter}", self.gui.algorithm.label()));
+                        }
+                    } else if self.gui.fallback.is_none() {
+                        self.gui.last_run = Some(self.gui.algorithm.label().to_string());
+                    }
+                    break;
+                }
+                ProgressMsg::Progress(p) => self.gui.last_progress = p.clamp(0.0, 1.0),
+                ProgressMsg::Fallback(reason) => {
+                    self.gui.fallback = Some(reason);
+                    self.preview_image = None;
+                }
+                ProgressMsg::Error(err) => {
+                    self.finish_job();
+                    self.gui.show_error(err);
+                    break;
+                }
+                ProgressMsg::Cancelled => {
+                    self.gui.fallback = None;
+                    self.finish_job();
+                    break;
+                }
+                ProgressMsg::UpdatePreview {
+                    width,
+                    height,
+                    data,
+                } => {
+                    let image =
+                        egui::ColorImage::from_rgb([width as usize, height as usize], &data);
+                    if let Some(preview) = &mut self.preview_image {
+                        preview.set(image, egui::TextureOptions::NEAREST);
+                    } else {
+                        self.preview_image = Some(ctx.load_texture(
+                            "assignment preview",
+                            image,
+                            egui::TextureOptions::NEAREST,
+                        ));
+                    }
+                }
+                ProgressMsg::UpdateAssignments(_) => {}
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn poll_drawing(&mut self) {
+        let Some(rx) = &self.drawing_rx else { return };
+        match rx.try_recv() {
+            Ok(ProgressMsg::UpdateAssignments(ids)) if ids.len() == self.seeds.len() => {
+                self.sim.set_assignments(ids, self.size.0);
+                self.gui.animate = true;
+            }
+            Ok(ProgressMsg::Error(e)) => {
+                self.stop_drawing();
+                self.gui.show_error(e);
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.stop_drawing();
+                self.gui
+                    .show_error("The drawing worker stopped. Reset the canvas to restart.".into());
+            }
+            _ => (),
+        }
+    }
+
+    fn update_canvas(
+        &mut self,
+        rs: &egui_wgpu::RenderState,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        if self.job.is_some() {
+            return Ok(());
+        }
+        if self.gif_recorder.is_recording() {
+            #[cfg(not(target_arch = "wasm32"))]
+            rs.device.poll(wgpu::PollType::Poll)?;
+            if self.gif_recorder.try_write_frame()? {
+                if self.gif_recorder.should_stop() {
+                    let name = self.gif_recorder.get_name(self.sim.name(), self.reverse);
+                    self.gui.animate = false;
+                    if !self.gif_recorder.finish(name) {
+                        self.stop_recording_gif(&rs.device, &rs.queue);
+                    }
+                    return Ok(());
+                }
+                self.gui.steps_remaining = self
+                    .gif_recorder
+                    .settings
+                    .steps_after(self.gif_recorder.frame_count - 1);
+            }
+            if self.gif_recorder.no_inflight() {
+                if self.gif_recorder.settings.fit_motion
+                    && self.gif_recorder.frame_count + 1
+                        == self.gif_recorder.settings.total_frames()
+                {
+                    self.sim.finish(&mut self.seeds);
+                    self.gui.steps_remaining = 0;
+                }
+                // Yield during long intervals so a high-resolution, low-FPS export
+                // remains cancellable. Never read a texture from before the step.
+                for _ in 0..self.gui.steps_remaining.min(4) {
+                    if self.sim.is_settled() {
+                        self.gui.steps_remaining = 0;
+                        break;
+                    }
+                    self.sim.update(&mut self.seeds, self.size.0);
+                    self.gui.steps_remaining -= 1;
+                }
+                if self.gui.steps_remaining == 0 {
+                    Self::upload_table(&rs.queue, &self.seed_tex, &self.seeds);
+                    self.run_gpu(rs);
+                    self.render_dirty = false;
+                    self.get_color_image_data(&rs.device, &rs.queue)?;
+                }
+            }
+        } else if self.gui.animate || self.render_dirty {
+            if self.gui.animate {
+                self.sim.update(&mut self.seeds, self.size.0);
+                self.gui.animate = !self.sim.is_settled();
+                Self::upload_table(&rs.queue, &self.seed_tex, &self.seeds);
+            }
+            self.run_gpu(rs);
+            self.render_dirty = false;
+        }
+        Ok(())
+    }
+
+    fn toolbar(&mut self, ctx: &egui::Context, rs: &egui_wgpu::RenderState) {
+        egui::TopBottomPanel::top("top")
+            .frame(egui::Frame::side_top_panel(&ctx.style()).inner_margin(9))
+            .show(ctx, |ui| {
+                if self.job.is_some()
+                    || self.gui.configuring_generation.is_some()
+                    || self.gui.export_dialog
+                    || !self.gif_recorder.not_recording()
+                    || self.gui.error_message.is_some()
+                {
+                    ui.disable();
+                }
+                ui.spacing_mut().interact_size.y = 26.0;
+                ui.horizontal_wrapped(|ui| {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if matches!(self.gui.mode, GuiMode::Draw) {
+                        if ui.button("Back").clicked() {
+                            self.stop_drawing();
+                            self.gui.mode = GuiMode::Transform;
+                            self.reset_sim(&rs.device, &rs.queue);
+                            self.gui.animate = true;
+                        }
+                        if ui.button("Reset canvas").clicked() {
+                            self.init_canvas(&rs.device, &rs.queue);
+                        }
+                        ui.weak("Keys 1–5 change brush color");
+                        return;
+                    }
+                    if options::primary(ui, "New image…").clicked() {
+                        if let Some((img, settings)) = &self.gui.saved_config {
+                            self.gui.configuring_generation = Some((
+                                img.clone(),
+                                settings.clone_with_new_id(),
+                                GuiImageCache::default(),
+                            ));
+                            #[cfg(target_arch = "wasm32")]
+                            hide_icons();
+                        } else {
+                            prompt_image(ctx, "Choose source image", self, |name, img, app| {
+                                let mut settings =
+                                    GenerationSettings::default(Uuid::new_v4(), name);
+                                settings.algorithm = app.gui.algorithm;
+                                app.gui.configuring_generation = Some((
+                                    ensure_reasonable_size(img),
+                                    settings,
+                                    GuiImageCache::default(),
+                                ));
+                                #[cfg(target_arch = "wasm32")]
+                                hide_icons();
+                            });
+                        }
+                    }
+                    self.preset_menu(ui, rs);
+                    ui.separator();
+                    if ui.button("Replay").clicked() {
+                        self.gui.animate = true;
+                        self.sim.prepare_play(&mut self.seeds, self.reverse);
+                    }
+                    if ui.checkbox(&mut self.reverse, "Reverse").changed() {
+                        self.gui.animate = true;
+                        self.reset_sim(&rs.device, &rs.queue);
+                    }
+                    if ui.button("Export GIF…").clicked() {
+                        self.gui.export_dialog = true;
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if ui.button("Draw").clicked() {
+                        self.gui.mode = GuiMode::Draw;
+                        self.init_canvas(&rs.device, &rs.queue);
+                    }
+                });
+                if let Some(reason) = &self.gui.fallback {
+                    ui.colored_label(
+                        ui.visuals().warn_fg_color,
+                        "GPU unavailable · CPU Fast fallback",
+                    )
+                    .on_hover_text(reason);
+                } else if let Some(label) = &self.gui.last_run {
+                    ui.weak(format!("Last calculation · {label}"));
+                }
+            });
+    }
+
+    fn preset_menu(&mut self, ui: &mut egui::Ui, rs: &egui_wgpu::RenderState) {
+        let mut select = None;
+        let mut remove = None;
+        egui::ComboBox::from_id_salt("presets")
+            .width(150.0)
+            .selected_text(self.sim.name())
+            .show_ui(ui, |ui| {
+                for (i, preset) in self.gui.presets.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        if ui
+                            .selectable_label(i == self.gui.current_preset, &preset.inner.name)
+                            .clicked()
+                        {
+                            select = Some(i);
+                            ui.close();
+                        }
+                        if self.gui.presets.len() > 5
+                            && ui
+                                .small_button("×")
+                                .on_hover_text("Delete preset")
+                                .clicked()
+                        {
+                            remove = Some(i);
+                        }
+                    });
+                }
+            });
+        if let Some(index) = remove {
+            self.gui.presets.remove(index);
+            match index.cmp(&self.gui.current_preset) {
+                std::cmp::Ordering::Equal => select = Some(index.min(self.gui.presets.len() - 1)),
+                std::cmp::Ordering::Less => self.gui.current_preset -= 1,
+                std::cmp::Ordering::Greater => (),
+            }
+        }
+        if let Some(index) = select {
+            self.change_sim(
+                &rs.device,
+                &rs.queue,
+                self.gui.presets[index].clone(),
+                index,
+            );
+            self.gui.animate = true;
+        }
+    }
+}
+
 impl App for ObamifyApp {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         eframe::set_value(storage, "presets", &self.gui.presets);
-        eframe::set_value(storage, "has_obamified_once", &self.gui.has_obamified_once);
+        eframe::set_value(storage, "gif_settings", &self.gif_recorder.settings);
+        eframe::set_value(storage, "algorithm", &self.gui.algorithm);
     }
     fn update(&mut self, ctx: &egui::Context, frame: &mut Frame) {
         let Some(rs) = frame.wgpu_render_state() else {
@@ -145,670 +445,32 @@ impl App for ObamifyApp {
         };
 
         let device = &rs.device;
-        // Resize handling (match the egui "central panel" size)
-        //let available = ctx.available_rect();
-        // let target_size = (
-        //     available.width().max(1.0) as u32,
-        //     available.height().max(1.0) as u32,
-        // );
-        // if target_size != self.size {
-        //     self.resize(rs, target_size);
-        // }
-
-        // Ensure texture is registered exactly once per allocation
-        self.ensure_registered_texture(
-            rs,
-            if self.size.0 < 512 {
-                wgpu::FilterMode::Nearest
-            } else {
-                wgpu::FilterMode::Linear
-            },
-        );
-
         #[cfg(target_arch = "wasm32")]
-        self.ensure_worker(ctx);
-
-        // Run GPU pipeline
-        if let Some(img) = &self.preview_image {
-            // show image
-            let img = if img.width() != self.size.0 || img.height() != self.size.1 {
-                &image::imageops::resize(
-                    img,
-                    self.size.0,
-                    self.size.1,
-                    image::imageops::FilterType::Nearest,
-                )
-            } else {
-                img
-            };
-            let rgba: image::ImageBuffer<image::Rgba<u8>, Vec<u8>> = img.convert();
-            let rgba = rgba.into_raw();
-            rs.queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &self.color_tex,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                &rgba,
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(4 * self.size.0),
-                    rows_per_image: Some(self.size.1),
-                },
-                wgpu::Extent3d {
-                    width: self.size.0,
-                    height: self.size.1,
-                    depth_or_array_layers: 1,
-                },
-            );
-        } else {
-            self.run_gpu(rs);
-
-            if self.gui.animate {
-                if self.gif_recorder.is_recording() {
-                    if self.gif_recorder.no_inflight() {
-                        if let Err(e) = self.get_color_image_data(device, &rs.queue) {
-                            self.gif_recorder.status = GifStatus::Error(e.to_string());
-                        }
+        {
+            self.gif_recorder.poll_save();
+            if let Some(rx) = &self.gui.pending_image {
+                match rx.try_recv() {
+                    Ok(action) => {
+                        self.gui.pending_image = None;
+                        action(self);
                     }
-                    match self.gif_recorder.try_write_frame() {
-                        Err(e) => {
-                            self.gif_recorder.status = GifStatus::Error(e.to_string());
-                            self.gui.animate = false;
-                        }
-                        Ok(true) => {
-                            for _ in 0..(60 / GIF_FRAMERATE) {
-                                self.sim.update(&mut self.seeds, self.size.0);
-                            }
-
-                            self.gif_recorder.frame_count += 1;
-
-                            if self.gif_recorder.should_stop() {
-                                // finish recording
-                                if !self.gif_recorder.finish(
-                                    self.gif_recorder.get_name(self.sim.name(), self.reverse),
-                                ) {
-                                    // cancelled
-                                    self.stop_recording_gif(device, &rs.queue);
-                                }
-
-                                self.gui.animate = false;
-                            } else {
-                                // queue next frame
-                                if let Err(e) = self.get_color_image_data(device, &rs.queue) {
-                                    self.gif_recorder.status = GifStatus::Error(e.to_string());
-                                }
-                            }
-                        }
-
-                        Ok(false) => { /* not ready yet */ }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        self.gui.pending_image = None
                     }
-                } else {
-                    self.sim.update(&mut self.seeds, self.size.0);
+                    Err(std::sync::mpsc::TryRecvError::Empty) => (),
                 }
-                rs.queue
-                    .write_buffer(&self.seed_buf, 0, bytemuck::cast_slice(&self.seeds));
-                // Update seed texture for WebGL compatibility
-                self.update_seed_texture_data(&rs.queue, &self.seeds);
             }
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        self.poll_drawing();
+        self.poll_generation(ctx, rs);
 
-        // let dt = self.prev_frame_time.elapsed();
-        // self.prev_frame_time = std::time::Instant::now();
-        // self.gui.fps_text = format!(
-        //     "{:5.2} ms/frame (~{:06.0} FPS)",
-        //     dt.as_secs_f64() * 1000.0,
-        //     1.0 / dt.as_secs_f64()
-        // );
-
-        let screen_width = ctx.available_rect().width();
-        let is_landscape = screen_width > ctx.available_rect().height();
-        let mobile_layout = screen_width < 750.0;
-
-        let baseline_zoom = if is_landscape { 1.4_f32 } else { 1.0_f32 };
-
-        egui::TopBottomPanel::top("top").show(ctx, |ui| {
-            ui.ctx().set_zoom_factor(baseline_zoom);
-            ui.allocate_ui_with_layout(
-                egui::vec2(ui.available_width(), 0.0),
-                if !mobile_layout {
-                    egui::Layout::left_to_right(egui::Align::Min).with_main_wrap(true)
-                } else {
-                    egui::Layout::top_down(egui::Align::Min)
-                },
-                |ui| {
-                    match self.gui.mode {
-                        #[cfg(not(target_arch = "wasm32"))]
-                        GuiMode::Draw => {
-                            if ui.button("reset").clicked() {
-                                self.init_canvas(device, &rs.queue);
-                            }
-
-                            while let Some(msg) = self.get_latest_msg() {
-                                match msg {
-                                    ProgressMsg::UpdatePreview {
-                                        width,
-                                        height,
-                                        data,
-                                    } => {
-                                        let image =
-                                            image::ImageBuffer::from_vec(width, height, data);
-                                        self.preview_image = image;
-                                    }
-                                    ProgressMsg::Cancelled => {
-                                        self.gui.process_cancelled.store(false, Ordering::Relaxed);
-                                        self.preview_image = None;
-
-                                        ui.close();
-                                    }
-                                    ProgressMsg::UpdateAssignments(assignments) => {
-                                        self.sim.set_assignments(assignments, self.size.0)
-                                    }
-                                    ProgressMsg::Progress(_) => todo!(),
-                                    ProgressMsg::Done(_) => todo!(),
-                                    ProgressMsg::Error(_) => todo!(),
-                                }
-                            }
-
-                            if ui
-                                .add(egui::Button::new(egui::RichText::new("🏠")))
-                                .on_hover_text("transform mode")
-                                .clicked()
-                            {
-                                self.gui.mode = GuiMode::Transform;
-                                self.change_sim(device, &rs.queue, self.gui.presets[0].clone(), 0);
-                            }
-                        }
-
-                        GuiMode::Transform => {
-                            ui.horizontal_wrapped(|ui| {
-                                if ui.add(egui::Button::new("play transformation")).clicked() {
-                                    self.gui.animate = true;
-                                    self.sim.prepare_play(&mut self.seeds, self.reverse);
-                                }
-                                if ui
-                                    .add(egui::Checkbox::new(&mut self.reverse, "reverse"))
-                                    .changed()
-                                {
-                                    self.gui.animate = true;
-                                    self.reset_sim(device, &rs.queue);
-                                }
-                                // if ui.button("reload").clicked() {
-                                //     self.reset_sim(device, &rs.queue);
-                                //     self.gui.animate = false;
-                                // }
-                            });
-                            ui.separator();
-
-                            if ui
-                                .button(if self.reverse {
-                                    "save reverse gif"
-                                } else {
-                                    "save gif"
-                                })
-                                .clicked()
-                            {
-                                self.gif_recorder.status = GifStatus::Recording;
-                                self.gif_recorder.encoder = None;
-                                if let Err(err) = self
-                                    .gif_recorder
-                                    .init_encoder(self.colors.read().unwrap().as_ref())
-                                {
-                                    self.gif_recorder.status = GifStatus::Error(err.to_string());
-                                } else {
-                                    self.resize_textures(
-                                        device,
-                                        (GIF_RESOLUTION, GIF_RESOLUTION),
-                                        false,
-                                    );
-                                    self.reset_sim(device, &rs.queue);
-                                    self.gui.animate = true;
-                                    for _ in 0..20 {
-                                        self.sim.update(&mut self.seeds, self.size.0);
-                                    }
-                                }
-                            }
-
-                            ui.separator();
-                            // choose preset
-                            // for (i, preset) in self.gui.presets.clone().into_iter().enumerate() {
-                            //     if ui.button(i.to_string()).clicked() {
-                            //         self.change_sim(device, preset);
-                            //         self.gui.animate = false;
-                            //     }
-                            // }
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label("choose preset:");
-                                egui::ComboBox::from_label("")
-                                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-                                    .selected_text({
-                                        let name = self.sim.name();
-                                        if name.chars().count() > 13 {
-                                            let truncated: String = name.chars().take(10).collect();
-                                            format!("{truncated}…")
-                                        } else {
-                                            name.clone()
-                                        }
-                                    })
-                                    .show_ui(ui, |ui| {
-                                        let mut to_remove: Option<usize> = None;
-                                        let mut close_menu = false;
-
-                                        for (i, preset) in
-                                            self.gui.presets.clone().into_iter().enumerate()
-                                        {
-                                            ui.horizontal(|ui| {
-                                                let remove_enabled = self.gui.presets.len() > 5;
-
-                                                // Calculate width for delete button (so preset button can fill the rest)
-                                                let del_width = if remove_enabled {
-                                                    let txt = egui::WidgetText::from("x");
-                                                    let galley = txt.into_galley(
-                                                        ui,
-                                                        None,
-                                                        f32::INFINITY,
-                                                        egui::TextStyle::Button,
-                                                    );
-                                                    galley.size().x
-                                                        + ui.spacing().button_padding.x * 2.0
-                                                } else {
-                                                    0.0
-                                                };
-                                                let spacing = if remove_enabled {
-                                                    ui.spacing().item_spacing.x
-                                                } else {
-                                                    0.0
-                                                };
-
-                                                let preset_width =
-                                                    (ui.available_width() - del_width - spacing)
-                                                        .max(0.0);
-
-                                                let selected = i == self.gui.current_preset;
-                                                let preset_resp = ui.add_sized(
-                                                    [preset_width, ui.spacing().interact_size.y],
-                                                    egui::Button::selectable(
-                                                        selected,
-                                                        &preset.inner.name,
-                                                    ),
-                                                );
-
-                                                if remove_enabled
-                                                    && ui
-                                                        .small_button("x")
-                                                        .on_hover_text("delete preset")
-                                                        .clicked()
-                                                {
-                                                    to_remove = Some(i);
-                                                } else if preset_resp.clicked() {
-                                                    self.change_sim(
-                                                        device,
-                                                        &rs.queue,
-                                                        preset.clone(),
-                                                        i,
-                                                    );
-                                                    self.gui.animate = true;
-                                                    self.gui.current_preset = i;
-                                                    close_menu = true;
-                                                }
-                                            });
-                                        }
-
-                                        if let Some(idx) = to_remove {
-                                            let removed_current = idx == self.gui.current_preset;
-                                            self.gui.presets.remove(idx);
-                                            if removed_current {
-                                                let new_index = idx.min(self.gui.presets.len() - 1);
-                                                self.change_sim(
-                                                    device,
-                                                    &rs.queue,
-                                                    self.gui.presets[new_index].clone(),
-                                                    new_index,
-                                                );
-                                                self.gui.current_preset = new_index;
-                                            } else if idx < self.gui.current_preset {
-                                                self.gui.current_preset -= 1;
-                                            }
-                                        }
-
-                                        if close_menu {
-                                            ui.close();
-                                        }
-                                    });
-
-                                // Make button glow if user hasn't obamified once
-                                let button_response = if !self.gui.has_obamified_once {
-                                    // Create a glowing effect by animating the button outline
-                                    let time = ui.input(|i| i.time);
-                                    let pulse = ((time * 2.0).sin() * 0.5 + 0.5) as f32;
-                                    let glow_color = egui::Color32::from_rgb(
-                                        (30.0 + pulse * 100.0) as u8,
-                                        (120.0 + pulse * 135.0) as u8,
-                                        (200.0 + pulse * 55.0) as u8,
-                                    );
-
-                                    let button = egui::Button::new("obamify new image")
-                                        .stroke(egui::Stroke::new(1.0, glow_color));
-                                    ui.add(button)
-                                } else {
-                                    ui.button("obamify new image")
-                                };
-
-                                if button_response.clicked() {
-                                    // open file select
-                                    if let Some((ref img, ref settings)) = self.gui.saved_config {
-                                        self.gui.configuring_generation = Some((
-                                            img.clone(),
-                                            settings.clone_with_new_id(),
-                                            GuiImageCache::default(),
-                                        ));
-                                        #[cfg(target_arch = "wasm32")]
-                                        hide_icons();
-                                    } else {
-                                        prompt_image(
-                                            "choose image to obamify",
-                                            self,
-                                            |name: String, mut img: SourceImg, app: &mut ObamifyApp| {
-                                                img = ensure_reasonable_size(img);
-                                                app.gui.configuring_generation = Some((
-                                                    img,
-                                                    GenerationSettings::default(Uuid::new_v4(), name),
-                                                    GuiImageCache::default(),
-                                                ));
-                                                #[cfg(target_arch = "wasm32")]
-                                                hide_icons();
-                                            },
-                                        );
-                                    }
-                                }
-                            });
-                            ui.separator();
-
-                            if ui
-                                .add(egui::Button::new(egui::RichText::new("✏")))
-                                .on_hover_text("drawing mode")
-                                .clicked()
-                            {
-                                #[cfg(not(target_arch = "wasm32"))]
-                                {
-                                    self.gui.mode = GuiMode::Draw;
-                                    self.init_canvas(device, &rs.queue);
-                                }
-
-                                #[cfg(target_arch = "wasm32")]
-                                {
-                                    web_sys::window()
-                                        .unwrap()
-                                        .alert_with_message(
-                                            "drawing mode not available on the web version :(",
-                                        )
-                                        .ok();
-                                }
-                            }
-                        }
-                    }
-                },
-            );
-        });
-        if self.gui.configuring_generation.is_some() {
-            Window::new("obamification settings")
-                .max_width(screen_width.min(400.0) * 0.8)
-                //.max_height(500.0)
-                .resizable(false)
-                .collapsible(false)
-                .movable(false)
-                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-                .show(ctx, |ui| {
-                    //ctx.set_zoom_factor((screen_width / 400.0).max(1.0) * baseline_zoom);
-                    // ui.set_width((screen_width * 0.9).min(400.0));
-                    // ui.set_max_height(500.0);
-                    let max_w = ui.available_width();
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(max_w, 0.0),
-                        egui::Layout::top_down(egui::Align::Center),
-                        |ui| {
-                            ui.set_max_width(max_w);
-                            // ui.add(egui::Label::new(
-                            //     egui::RichText::new("obamification settings")
-                            //         .heading()
-                            //         .strong(),
-                            // ));
-                            // ui.separator();
-                            ui.allocate_ui_with_layout(
-                                egui::vec2(max_w, 0.0),
-                                egui::Layout::left_to_right(egui::Align::Center)
-                                    .with_main_wrap(true),
-                                |ui| {
-                                    ui.label("name:");
-                                    if let Some((_, settings, _)) =
-                                        self.gui.configuring_generation.as_mut()
-                                    {
-                                        ui.text_edit_singleline(&mut settings.name);
-                                    }
-                                },
-                            );
-
-                            ui.separator();
-
-                            let mut change_source = false;
-                            let mut change_target = false;
-
-                            ui.allocate_ui_with_layout(
-                                egui::vec2(max_w, 0.0),
-                                egui::Layout::left_to_right(egui::Align::Center)
-                                    .with_main_wrap(true)
-                                    .with_main_justify(true),
-                                |ui| {
-                                    ui.set_max_width(max_w);
-                                    if let Some((source_img, settings, cache)) =
-                                        self.gui.configuring_generation.as_mut()
-                                    {
-                                        change_source = image_crop_gui(
-                                            "source",
-                                            ui,
-                                            source_img,
-                                            &mut settings.source_crop_scale,
-                                            &mut cache.source_preview,
-                                        );
-                                        if is_landscape {
-                                            // ./arrow-right.svg
-                                            ui.vertical(|ui| {
-                                                image_overlap_preview(
-                                                    "overlap preview",
-                                                    ui,
-                                                    settings,
-                                                    cache,
-                                                    source_img,
-                                                    &settings.get_raw_target(),
-                                                    0.5,
-                                                );
-
-                                                ui.add(
-                                                    egui::Image::new(egui::include_image!(
-                                                        "./arrow-right.svg"
-                                                    ))
-                                                    .max_size(egui::vec2(50.0, 50.0)),
-                                                );
-                                            });
-                                        }
-
-                                        change_target = image_crop_gui(
-                                            "target",
-                                            ui,
-                                            &settings.get_raw_target(),
-                                            &mut settings.target_crop_scale,
-                                            &mut cache.target_preview,
-                                        );
-                                    }
-                                },
-                            );
-
-                            if change_source {
-                                prompt_image(
-                                    "choose image to obamify",
-                                    self,
-                                    |_, mut img: SourceImg, app: &mut ObamifyApp| {
-                                        img = ensure_reasonable_size(img);
-                                        if let Some((src, _, cache)) =
-                                            &mut app.gui.configuring_generation
-                                        {
-                                            *src = img;
-                                            cache.source_preview = None;
-                                        }
-                                    },
-                                );
-                            } else if change_target {
-                                prompt_image(
-                                    "choose custom target image",
-                                    self,
-                                    |_, mut img: SourceImg, app: &mut ObamifyApp| {
-                                        img = ensure_reasonable_size(img);
-                                        if let Some((_, settings, cache)) =
-                                            &mut app.gui.configuring_generation
-                                        {
-                                            settings.set_raw_target(img);
-                                            cache.target_preview = None;
-                                        }
-                                    },
-                                );
-                            }
-
-                            ui.separator();
-
-                            if let Some((_img, settings, _)) =
-                                self.gui.configuring_generation.as_mut()
-                            {
-                                egui::CollapsingHeader::new("advanced settings")
-                                    .default_open(false)
-                                    .show(ui, |ui| {
-                                        ui.allocate_ui_with_layout(
-                                            egui::vec2(max_w, 0.0),
-                                            egui::Layout::top_down(egui::Align::Min),
-                                            |ui| {
-                                                let slider_w = ui.available_width().min(260.0);
-                                                ui.add_sized(
-                                                    [slider_w, 20.0],
-                                                    egui::Slider::new(
-                                                        &mut settings.sidelen,
-                                                        64..=256,
-                                                    )
-                                                    .text("resolution"),
-                                                );
-
-                                                let slider_w = ui.available_width().min(260.0);
-                                                ui.add_sized(
-                                                    [slider_w, 20.0],
-                                                    egui::Slider::new(
-                                                        &mut settings.proximity_importance,
-                                                        0..=50,
-                                                    )
-                                                    .text("proximity importance"),
-                                                );
-
-                                                let mut algorithm = match settings.algorithm {
-                                                    calculate::util::Algorithm::Optimal => {
-                                                        "optimal algorithm"
-                                                    }
-                                                    calculate::util::Algorithm::Genetic => {
-                                                        "fast algorithm"
-                                                    }
-                                                };
-
-                                                egui::ComboBox::from_id_salt("algorithm_select")
-                                                    .selected_text(algorithm)
-                                                    .show_ui(ui, |ui| {
-                                                        if ui.button("optimal algorithm").clicked()
-                                                        {
-                                                            algorithm = "optimal algorithm";
-                                                            settings.algorithm =
-                                                                calculate::util::Algorithm::Optimal;
-                                                        }
-                                                        if ui.button("fast algorithm").clicked() {
-                                                            algorithm = "fast algorithm";
-                                                            settings.algorithm =
-                                                                calculate::util::Algorithm::Genetic;
-                                                        }
-                                                    });
-                                            },
-                                        );
-                                    });
-                            }
-                            ui.separator();
-                            ui.horizontal_wrapped(|ui| {
-                                if ui
-                                    .add(egui::Button::new(egui::RichText::new("start!").strong()))
-                                    .clicked()
-                                {
-                                    if let Some((img, mut settings, _)) =
-                                        self.gui.configuring_generation.take()
-                                    {
-                                        self.gui.show_progress_modal(settings.id);
-                                        self.gui.saved_config =
-                                            Some((img.clone(), settings.clone()));
-                                        //self.gui.currently_processing = Some(path.clone());
-                                        //self.change_sim(device, path.clone(), false);
-
-                                        // adjust for consistency across resolutions
-                                        settings.proximity_importance =
-                                            (settings.proximity_importance as f32
-                                                / (settings.sidelen as f32 / 128.0))
-                                                as i64;
-
-                                        self.gui
-                                            .process_cancelled
-                                            .store(false, std::sync::atomic::Ordering::Relaxed);
-
-                                        let unprocessed = UnprocessedPreset {
-                                            name: settings.name.clone(),
-                                            width: img.width(),
-                                            height: img.height(),
-                                            source_img: img.into_raw(),
-                                        };
-
-                                        self.resize_textures(
-                                            device,
-                                            (settings.sidelen, settings.sidelen),
-                                            false,
-                                        );
-
-                                        #[cfg(target_arch = "wasm32")]
-                                        {
-                                            self.start_job(unprocessed, settings);
-                                        }
-
-                                        #[cfg(not(target_arch = "wasm32"))]
-                                        {
-                                            std::thread::spawn({
-                                                let tx = self.progress_tx.clone();
-                                                let cancelled = self.gui.process_cancelled.clone();
-                                                move || {
-                                                    let result = calculate::process(
-                                                        unprocessed,
-                                                        settings,
-                                                        &mut tx.clone(),
-                                                        cancelled,
-                                                    );
-                                                    if let Err(err) = result {
-                                                        tx.send(ProgressMsg::Error(
-                                                            err.to_string(),
-                                                        ))
-                                                        .ok();
-                                                    }
-                                                }
-                                            });
-                                        }
-                                    }
-                                }
-                                if ui.button("cancel").clicked() {
-                                    self.gui.configuring_generation = None;
-                                    #[cfg(target_arch = "wasm32")]
-                                    show_icons();
-                                }
-                            });
-                        },
-                    );
-                });
+        self.toolbar(ctx, rs);
+        if self.gui.export_dialog {
+            self.export_options(ctx, rs);
+        }
+        if self.gui.configuring_generation.is_some() && self.gui.error_message.is_none() {
+            self.configure_generation(ctx);
         }
 
         if let Some(progress_id) = self.gui.show_progress_modal {
@@ -817,98 +479,23 @@ impl App for ObamifyApp {
                 .collapsible(false)
                 .movable(false)
                 .resizable(false)
-                .anchor(egui::Align2::CENTER_BOTTOM, (0.0, 0.0))
+                .anchor(egui::Align2::CENTER_BOTTOM, [0.0, -12.0])
                 .show(ctx, |ui| {
-                    let processing_label_message = "processing...";
-                    ui.vertical(|ui| {
-                        ui.set_min_width(ui.available_width().min(400.0));
-                        while let Some(msg) = self.get_latest_msg() {
-                            match msg {
-                                ProgressMsg::Done(new_preset) => {
-                                    self.preview_image = None;
-                                    self.resize_textures(
-                                        device,
-                                        (DEFAULT_RESOLUTION, DEFAULT_RESOLUTION),
-                                        false,
-                                    );
-                                    //self.gui.presets = get_presets();
-                                    self.gui.presets.push(new_preset.clone());
-                                    self.change_sim(
-                                        device,
-                                        &rs.queue,
-                                        new_preset,
-                                        self.gui.presets.len() - 1,
-                                    );
-                                    self.gui.animate = true;
-                                    self.gui.has_obamified_once = true;
-                                    self.gui.hide_progress_modal();
-                                    ui.close();
-                                    break;
-                                }
-                                ProgressMsg::Progress(p) => {
-                                    self.gui.last_progress = p;
-                                }
-                                ProgressMsg::Error(err) => {
-                                    ui.label(format!("error: {}", err));
-                                    if ui.button("close").clicked() {
-                                        ui.close();
-                                    }
-                                }
-                                ProgressMsg::UpdatePreview {
-                                    width,
-                                    height,
-                                    data,
-                                } => {
-                                    let image = image::ImageBuffer::from_vec(width, height, data);
-                                    self.preview_image = image;
-                                }
-                                ProgressMsg::Cancelled => {
-                                    self.preview_image = None;
-                                    self.resize_textures(
-                                        device,
-                                        (DEFAULT_RESOLUTION, DEFAULT_RESOLUTION),
-                                        false,
-                                    );
-                                    self.gui.hide_progress_modal();
-                                    ui.close();
-                                }
-                                ProgressMsg::UpdateAssignments(assignments) => {
-                                    self.sim.set_assignments(assignments, self.size.0)
-                                }
-                            }
-                        }
-
-                        if self.gui.process_cancelled.load(Ordering::Relaxed) {
-                            ui.label("cancelling...");
-                        } else if self.gui.last_progress == 0.0 {
-                            ui.label("preparing...");
-                        } else {
-                            ui.label(processing_label_message);
-                        }
-                        ui.add(egui::ProgressBar::new(self.gui.last_progress).show_percentage());
-
-                        ui.horizontal(|ui| {
-                            if ui.button("cancel").clicked() {
-                                #[cfg(target_arch = "wasm32")]
-                                {
-                                    if let Some(w) = &self.worker {
-                                        w.terminate();
-                                    }
-                                    self.worker = None;
-                                    self.preview_image = None;
-                                    self.resize_textures(
-                                        device,
-                                        (DEFAULT_RESOLUTION, DEFAULT_RESOLUTION),
-                                        false,
-                                    );
-                                    self.gui.hide_progress_modal();
-                                    ui.close();
-                                }
-                                self.gui.process_cancelled.store(true, Ordering::Relaxed);
-                                self.gui.last_progress = 0.0;
-                            }
-                        })
-                    });
+                    ui.set_min_width(280.0_f32.min(ui.available_width()));
+                    let label = if self.gui.fallback.is_some() {
+                        "CPU Fast · fallback"
+                    } else {
+                        self.gui.algorithm.label()
+                    };
+                    ui.label(format!("Matching cells · {label}"));
+                    if let Some(reason) = &self.gui.fallback {
+                        ui.small(reason);
+                    }
+                    ui.add(egui::ProgressBar::new(self.gui.last_progress).show_percentage());
+                    if ui.button("Cancel").clicked() {
+                        self.gui.fallback = None;
+                        self.finish_job();
+                    }
                 });
         } else if !self.gif_recorder.not_recording() {
             Modal::new(format!("recording_progress_{}", self.gif_recorder.id).into()).show(
@@ -916,8 +503,15 @@ impl App for ObamifyApp {
                 |ui| {
                     match self.gif_recorder.status.clone() {
                         GifStatus::Recording => {
-                            ui.label("recording gif...");
-                            if ui.button("cancel").clicked() {
+                            let total = self.gif_recorder.settings.total_frames();
+                            ui.label(format!(
+                                "Recording GIF · frame {} of {total}",
+                                self.gif_recorder.frame_count
+                            ));
+                            ui.add(egui::ProgressBar::new(
+                                self.gif_recorder.frame_count as f32 / total as f32,
+                            ));
+                            if ui.button("Cancel").clicked() {
                                 self.stop_recording_gif(device, &rs.queue);
                                 self.gui.animate = false;
                             }
@@ -926,22 +520,26 @@ impl App for ObamifyApp {
                         GifStatus::Error(err) => {
                             ui.label(format!("Error: {}", err));
                             ui.horizontal(|ui| {
-                                if ui.button("close").clicked() {
+                                if ui.button("Close").clicked() {
                                     self.stop_recording_gif(device, &rs.queue);
                                 }
                             });
                         }
                         #[cfg(not(target_arch = "wasm32"))]
                         GifStatus::Complete(path) => {
-                            ui.label("gif saved!");
+                            ui.label("GIF saved");
                             ui.horizontal(|ui| {
-                                if ui.button("open file").clicked() {
+                                if ui.button("Show in folder").clicked() {
                                     opener::reveal(path).ok();
                                 }
-                                if ui.button("close").clicked() {
+                                if ui.button("Close").clicked() {
                                     self.stop_recording_gif(device, &rs.queue);
                                 }
                             });
+                        }
+                        #[cfg(target_arch = "wasm32")]
+                        GifStatus::Saving => {
+                            ui.label("Saving GIF…");
                         }
                         #[cfg(target_arch = "wasm32")]
                         GifStatus::Complete => {
@@ -955,28 +553,45 @@ impl App for ObamifyApp {
         }
         if let Some(err) = &self.gui.error_message {
             let mut close = false;
-            Window::new("error")
-                .collapsible(false)
-                .movable(true)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-                .show(ctx, |ui| {
-                    ui.label(err);
-                    if ui.button("close").clicked() {
-                        close = true;
-                    }
-                });
-            if close {
+            let response = Modal::new("error".into()).show(ctx, |ui| {
+                ui.set_max_width(360.0);
+                ui.heading("Unable to continue");
+                ui.label(err);
+                close = ui.button("Close").clicked();
+            });
+            if close || response.should_close() {
                 self.gui.hide_error();
             }
         }
+        let recording = self.gif_recorder.is_recording();
+        if let Err(e) = self.update_canvas(rs) {
+            self.gif_recorder.status = GifStatus::Error(e.to_string());
+            self.gui.animate = false;
+        }
+        if recording && !self.gif_recorder.is_recording() {
+            // The status was already painted before the final frame was processed.
+            ctx.request_repaint();
+        }
+        self.ensure_registered_texture(
+            rs,
+            if self.size.0 < 512 {
+                wgpu::FilterMode::Nearest
+            } else {
+                wgpu::FilterMode::Linear
+            },
+        );
         egui::CentralPanel::default()
-            .frame(egui::Frame::new())
+            .frame(egui::Frame::NONE)
             .show(ctx, |ui| {
                 ui.with_layout(
                     egui::Layout::centered_and_justified(egui::Direction::TopDown),
                     |ui| {
-                        if let Some(id) = self.egui_tex_id {
+                        if let Some(id) = self
+                            .preview_image
+                            .as_ref()
+                            .map(|t| t.id())
+                            .or(self.egui_tex_id)
+                        {
                             let full = ui.available_size();
                             let aspect = self.size.0 as f32 / self.size.1 as f32;
                             let desired = full.x.min(full.y) * egui::vec2(1.0, aspect);
@@ -984,7 +599,7 @@ impl App for ObamifyApp {
 
                             #[cfg(not(target_arch = "wasm32"))]
                             if matches!(self.gui.mode, GuiMode::Draw) {
-                                self.handle_drawing(ctx, device, &rs.queue, ui, aspect);
+                                self.handle_drawing(ctx, &rs.queue, ui, aspect);
                             }
                         } else {
                             ui.colored_label(Color32::LIGHT_RED, "Texture not ready");
@@ -1025,7 +640,7 @@ impl App for ObamifyApp {
             }
             // show selected drawing color
             egui::Area::new("drawing_color".into())
-                .anchor(egui::Align2::LEFT_TOP, egui::vec2(10.0, 30.0))
+                .anchor(egui::Align2::LEFT_TOP, egui::vec2(10.0, 55.0))
                 .show(ctx, |ui| {
                     let rect_size = 30.0;
                     let (rect, _resp) = ui.allocate_exact_size(
@@ -1158,23 +773,44 @@ impl App for ObamifyApp {
                 });
         }
 
-        // continuous repaint for animation
-        ctx.request_repaint();
-        self.frame_count += 1;
+        if self.job.is_none()
+            && (self.gui.animate || (self.render_dirty && !self.gif_recorder.is_recording()))
+        {
+            ctx.request_repaint();
+        } else if self.gif_recorder.is_recording() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(4));
+        }
+        #[cfg(target_arch = "wasm32")]
+        if matches!(self.gif_recorder.status, GifStatus::Saving) {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.drawing_rx.is_some() {
+            self.frame_count.fetch_add(1, Ordering::Relaxed);
+            if !self.gui.animate {
+                ctx.request_repaint_after(std::time::Duration::from_millis(80));
+            }
+        }
     }
 }
 
 fn prompt_image(
+    _ctx: &egui::Context,
     title: &'static str,
     app: &mut ObamifyApp,
     callback: impl FnOnce(String, image::RgbImage, &mut ObamifyApp) + 'static,
 ) {
     #[cfg(target_arch = "wasm32")]
     {
-        use wasm_bindgen_futures::spawn_local;
-        let app_ptr: *mut ObamifyApp = app;
-
-        spawn_local(async move {
+        let (tx, rx) = std::sync::mpsc::channel::<PendingImage>();
+        app.gui.pending_image = Some(rx);
+        let ctx = _ctx.clone();
+        let id = app
+            .gui
+            .configuring_generation
+            .as_ref()
+            .map(|(_, s, _)| s.id);
+        wasm_bindgen_futures::spawn_local(async move {
             if let Some(handle) = rfd::AsyncFileDialog::new()
                 .set_title(title)
                 .add_filter("image files", &["png", "jpg", "jpeg", "webp"])
@@ -1182,20 +818,24 @@ fn prompt_image(
                 .await
             {
                 let name = get_default_preset_name(handle.file_name());
-                let data = handle.read().await;
-                match image::load_from_memory(&data) {
-                    Ok(img) => unsafe {
-                        if let Some(app) = app_ptr.as_mut() {
-                            callback(name, img.to_rgb8(), app);
-                        }
-                    },
-                    Err(e) => unsafe {
-                        if let Some(app) = app_ptr.as_mut() {
-                            app.gui.show_error(format!("failed to load image: {}", e));
-                        }
-                    },
-                }
+                let image = image::load_from_memory(&handle.read().await);
+                let _ = tx.send(Box::new(move |app| {
+                    if id
+                        != app
+                            .gui
+                            .configuring_generation
+                            .as_ref()
+                            .map(|(_, s, _)| s.id)
+                    {
+                        return;
+                    }
+                    match image {
+                        Ok(img) => callback(name, img.to_rgb8(), app),
+                        Err(err) => app.gui.show_error(format!("Failed to load image: {err}")),
+                    }
+                }));
             }
+            ctx.request_repaint();
         });
     }
 
@@ -1218,14 +858,18 @@ fn prompt_image(
 }
 
 fn ensure_reasonable_size(img: SourceImg) -> SourceImg {
-    let max_side = 512;
+    let max_side = if cfg!(target_arch = "wasm32") {
+        512
+    } else {
+        2048
+    };
     let (w, h) = img.dimensions();
     if w <= max_side && h <= max_side {
         return img;
     }
     let scale = (max_side as f32 / w as f32).min(max_side as f32 / h as f32);
-    let new_w = (w as f32 * scale).round() as u32;
-    let new_h = (h as f32 * scale).round() as u32;
+    let new_w = (w as f32 * scale).round().max(1.0) as u32;
+    let new_h = (h as f32 * scale).round().max(1.0) as u32;
 
     image::imageops::resize(&img, new_w, new_h, image::imageops::FilterType::Lanczos3)
 }
@@ -1236,7 +880,6 @@ fn image_overlap_preview(
     settings: &GenerationSettings,
     cache: &mut GuiImageCache,
     source_img: &SourceImg,
-    get_raw_target: &SourceImg,
     blend: f32,
 ) {
     let tex = if cache.overlap_preview.is_none()
@@ -1244,7 +887,9 @@ fn image_overlap_preview(
         || cache.target_preview.is_none()
     {
         let src_img = settings.source_crop_scale.apply(source_img, 64);
-        let tgt_img = settings.target_crop_scale.apply(get_raw_target, 64);
+        let tgt_img = settings
+            .target_crop_scale
+            .apply(cache.raw_target.as_ref().unwrap(), 64);
         let blended = blend_rgb_images(&src_img, &tgt_img, blend);
         let p = ui.ctx().load_texture(
             arg,
@@ -1265,9 +910,13 @@ fn image_crop_gui(
     img: &SourceImg,
     crop_scale: &mut CropScale,
     cache: &mut Option<TextureHandle>,
+    side: f32,
 ) -> bool {
     let mut open_file_dialog = false;
     ui.vertical(|ui| {
+        ui.set_width(side);
+        ui.strong(name);
+        ui.spacing_mut().slider_width = (side - 46.0).max(56.0);
         let tex = match &cache {
             None => {
                 let p = ui.ctx().load_texture(
@@ -1280,8 +929,14 @@ fn image_crop_gui(
             }
             Some(t) => t.clone(),
         };
-        ui.add(egui::Image::from_texture(&tex));
-        if ui.button(format!("change {name} image")).clicked() {
+        ui.add(egui::Image::from_texture(&tex).fit_to_exact_size(egui::vec2(side, side)));
+        if ui
+            .add_sized(
+                [side, 24.0],
+                egui::Button::new(format!("Change {}", name.to_lowercase())),
+            )
+            .clicked()
+        {
             open_file_dialog = true;
         }
         // crop sliders
@@ -1293,19 +948,19 @@ fn image_crop_gui(
                 [slider_w, 20.0],
                 egui::Slider::new(&mut crop_scale.scale, 1.0..=5.0)
                     .show_value(false)
-                    .text("zoom"),
+                    .text("Zoom"),
             );
             ui.add_sized(
                 [slider_w, 20.0],
                 egui::Slider::new(&mut crop_scale.x, -1.0..=1.0)
                     .show_value(false)
-                    .text("x-off."),
+                    .text("X"),
             );
             ui.add_sized(
                 [slider_w, 20.0],
                 egui::Slider::new(&mut crop_scale.y, -1.0..=1.0)
                     .show_value(false)
-                    .text("y-off."),
+                    .text("Y"),
             );
 
             if values != *crop_scale {
@@ -1335,29 +990,6 @@ fn get_default_preset_name(mut n: String) -> String {
     }
     name
 }
-
-// fn blend_rgb_images(a: &image::RgbImage, b: &image::RgbImage, alpha: f32) -> image::RgbImage {
-//     assert_eq!(
-//         a.dimensions(),
-//         b.dimensions(),
-//         "Images must have same dimensions"
-//     );
-//     let (w, h) = a.dimensions();
-//     let alpha = alpha.clamp(0.0, 1.0);
-//     let inv = 1.0 - alpha;
-//     let mut out = image::RgbImage::new(w, h);
-//     for y in 0..h {
-//         for x in 0..w {
-//             let pa = a.get_pixel(x, y);
-//             let pb = b.get_pixel(x, y);
-//             let r = (pa[0] as f32 * inv + pb[0] as f32 * alpha).round() as u8;
-//             let g = (pa[1] as f32 * inv + pb[1] as f32 * alpha).round() as u8;
-//             let bch = (pa[2] as f32 * inv + pb[2] as f32 * alpha).round() as u8;
-//             out.put_pixel(x, y, image::Rgb([r, g, bch]));
-//         }
-//     }
-//     out
-// }
 
 pub fn blend_rgb_images(a: &SourceImg, b: &SourceImg, alpha: f32) -> SourceImg {
     assert_eq!(

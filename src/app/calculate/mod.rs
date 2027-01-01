@@ -7,12 +7,10 @@ pub mod util;
 #[cfg(target_arch = "wasm32")]
 pub mod worker;
 
-fn _debug_print(s: String) {
-    #[cfg(target_arch = "wasm32")]
-    web_sys::console::log_1(&s.into());
-    #[cfg(not(target_arch = "wasm32"))]
-    println!("{}", s);
-}
+#[cfg(not(target_arch = "wasm32"))]
+mod gpu;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use gpu::adapter_name;
 
 use crate::app::calculate::util::Algorithm;
 use crate::app::{
@@ -20,7 +18,6 @@ use crate::app::{
     preset::{Preset, UnprocessedPreset},
 };
 use egui::ahash::AHasher;
-use pathfinding::prelude::Weights;
 use serde::{Deserialize, Serialize};
 
 #[inline(always)]
@@ -47,10 +44,7 @@ struct ImgDiffWeights<'a> {
     settings: &'a GenerationSettings,
 }
 
-// const TARGET_IMAGE_PATH: &str = "./target.png";
-// const TARGET_WEIGHTS_PATH: &str = "./weights.png";
-
-impl Weights<i64> for ImgDiffWeights<'_> {
+impl ImgDiffWeights<'_> {
     fn rows(&self) -> usize {
         self.target.len()
     }
@@ -75,10 +69,6 @@ impl Weights<i64> for ImgDiffWeights<'_> {
             self.settings.proximity_importance,
         )
     }
-
-    fn neg(&self) -> Self {
-        todo!()
-    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -90,22 +80,20 @@ pub enum ProgressMsg {
         data: Vec<u8>,
     },
     UpdateAssignments(Vec<usize>),
-    Done(Preset), // result directory
+    Done(Preset),
+    Fallback(String),
     Error(String),
     Cancelled,
 }
 
-impl ProgressMsg {
-    pub fn typ(&self) -> &'static str {
-        match self {
-            ProgressMsg::Progress(_) => "progress",
-            ProgressMsg::UpdatePreview { .. } => "update_preview",
-            ProgressMsg::UpdateAssignments(_) => "update_assignments",
-            ProgressMsg::Done(_) => "done",
-            ProgressMsg::Error(_) => "error",
-            ProgressMsg::Cancelled => "cancelled",
+macro_rules! check_cancel {
+    ($flag:ident, $tx:ident) => {
+        #[cfg(not(target_arch = "wasm32"))]
+        if $flag.load(std::sync::atomic::Ordering::Relaxed) {
+            $tx.send(ProgressMsg::Cancelled);
+            return Ok(());
         }
-    }
+    };
 }
 
 type FxIndexSet<K> = indexmap::IndexSet<K, std::hash::BuildHasherDefault<AHasher>>;
@@ -116,13 +104,13 @@ pub fn process_optimal<S: ProgressSink>(
     tx: &mut S,
     #[cfg(not(target_arch = "wasm32"))] cancel: Arc<AtomicBool>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    check_cancel!(cancel, tx);
     let source_img = image::ImageBuffer::from_vec(
         unprocessed.width,
         unprocessed.height,
-        unprocessed.source_img.clone(),
+        unprocessed.source_img,
     )
-    .unwrap();
-    // let start_time = std::time::Instant::now();
+    .ok_or("Invalid source image dimensions")?;
     let (source_pixels, target_pixels, weights) = util::get_images(source_img, &settings)?;
 
     let weights = ImgDiffWeights {
@@ -134,7 +122,7 @@ pub fn process_optimal<S: ProgressSink>(
     };
 
     // pathfinding::kuhn_munkres, inlined to allow for progress bar and cancelling
-    let (_total_diff, assignments) = {
+    let assignments = {
         // We call x the rows and y the columns. (nx, ny) is the size of the matrix.
         let nx = weights.rows();
         let ny = weights.columns();
@@ -145,12 +133,9 @@ pub fn process_optimal<S: ProgressSink>(
         // xy represents matching for x, yz matching for y
         let mut xy: Vec<Option<usize>> = vec![None; nx];
         let mut yx: Vec<Option<usize>> = vec![None; ny];
-        // lx is the labelling for x nodes, ly the labelling for y nodes. We start
-        // with an acceptable labelling with the maximum possible values for lx
-        // and 0 for ly.
-        let mut lx: Vec<i64> = (0..nx)
-            .map(|row| (0..ny).map(|col| weights.at(row, col)).max().unwrap())
-            .collect::<Vec<_>>();
+        // Costs are negated, so zero is a feasible upper bound for every row.
+        // The first slack reduction of each root tightens its label lazily.
+        let mut lx = vec![0i64; nx];
         let mut ly: Vec<i64> = vec![0; ny];
         // s, augmenting, and slack will be reset every time they are reused. augmenting
         // contains Some(prev) when the corresponding node belongs to the augmenting path.
@@ -159,6 +144,7 @@ pub fn process_optimal<S: ProgressSink>(
         let mut slack = vec![0; ny];
         let mut slackx = Vec::with_capacity(ny);
         for root in 0..nx {
+            check_cancel!(cancel, tx);
             alternating.clear();
             alternating.resize(ny, None);
             // Find y such that the path is augmented. This will be set when breaking for the
@@ -176,7 +162,8 @@ pub fn process_optimal<S: ProgressSink>(
                 slackx.clear();
                 slackx.resize(ny, root);
                 Some(loop {
-                    let mut delta = pathfinding::num_traits::Bounded::max_value();
+                    check_cancel!(cancel, tx);
+                    let mut delta = i64::MAX;
                     let mut x = 0;
                     let mut y = 0;
                     // Select one of the smallest slack delta and its edge (x, y)
@@ -237,23 +224,11 @@ pub fn process_optimal<S: ProgressSink>(
                 y = prec;
             }
             if root % 100 == 0 {
-                // send progress
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                        tx.send(ProgressMsg::Cancelled);
-                        return Ok(());
-                    }
-                }
-
                 tx.send(ProgressMsg::Progress(root as f32 / nx as f32));
 
                 let data = make_new_img(
                     &source_pixels,
-                    &xy.clone()
-                        .into_iter()
-                        .map(|a| a.unwrap_or(0))
-                        .collect::<Vec<_>>(),
+                    &xy.iter().map(|a| a.unwrap_or(0)).collect::<Vec<_>>(),
                     settings.sidelen,
                 );
 
@@ -264,15 +239,8 @@ pub fn process_optimal<S: ProgressSink>(
                 });
             }
         }
-        (
-            lx.into_iter().sum::<i64>() + ly.into_iter().sum::<i64>(),
-            xy.into_iter().map(Option::unwrap).collect::<Vec<_>>(),
-        )
+        xy.into_iter().map(Option::unwrap).collect::<Vec<_>>()
     };
-
-    //let img = make_new_img(&source_pixels, &assignments, target.width());
-
-    //let dir_name = util::save_result(target, "todo".to_string(), source, assignments, img)?;
 
     tx.send(ProgressMsg::Done(Preset {
         inner: UnprocessedPreset {
@@ -284,13 +252,9 @@ pub fn process_optimal<S: ProgressSink>(
                 .flat_map(|(r, g, b)| [r, g, b])
                 .collect(),
         },
-        assignments: assignments.clone(),
+        assignments,
     }));
 
-    // println!(
-    //     "finished in {:.2?} seconds",
-    //     std::time::Instant::now().duration_since(start_time)
-    // );
     Ok(())
 }
 
@@ -355,13 +319,13 @@ pub fn process_genetic<S: ProgressSink>(
     tx: &mut S,
     #[cfg(not(target_arch = "wasm32"))] cancel: Arc<AtomicBool>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    check_cancel!(cancel, tx);
     let source_img = image::ImageBuffer::from_vec(
         unprocessed.width,
         unprocessed.height,
-        unprocessed.source_img.clone(),
+        unprocessed.source_img,
     )
-    .unwrap();
-    // let start_time = std::time::Instant::now();
+    .ok_or("Invalid source image dimensions")?;
     let (source_pixels, target_pixels, weights) = util::get_images(source_img, &settings)?;
 
     let mut pixels = source_pixels
@@ -383,15 +347,23 @@ pub fn process_genetic<S: ProgressSink>(
         .collect::<Vec<_>>();
 
     let mut rng = frand::Rand::with_seed(12345);
-    let swaps_per_generation = SWAPS_PER_GENERATION_PER_PIXEL * pixels.len();
+    let attempts = if settings.algorithm == Algorithm::Draft {
+        8
+    } else {
+        SWAPS_PER_GENERATION_PER_PIXEL
+    };
+    let swaps_per_generation = attempts * pixels.len();
 
     let mut max_dist = settings.sidelen;
     loop {
         let mut swaps_made = 0;
-        for _ in 0..swaps_per_generation {
+        for _attempt in 0..swaps_per_generation {
+            #[cfg(not(target_arch = "wasm32"))]
+            if _attempt % 8192 == 0 {
+                check_cancel!(cancel, tx);
+            }
             let apos = rng.gen_range(0..pixels.len() as u32) as usize;
-            let ax = apos as u16 % settings.sidelen as u16;
-            let ay = apos as u16 / settings.sidelen as u16;
+            let (ax, ay) = source_position(apos, settings.sidelen);
             let bx = (ax as i16 + rng.gen_range(-(max_dist as i16)..(max_dist as i16 + 1)))
                 .clamp(0, settings.sidelen as i16 - 1) as u16;
             let by = (ay as i16 + rng.gen_range(-(max_dist as i16)..(max_dist as i16 + 1)))
@@ -426,22 +398,14 @@ pub fn process_genetic<S: ProgressSink>(
             }
         }
 
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                println!("cancelled");
-                tx.send(ProgressMsg::Cancelled);
-                return Ok(());
-            }
-        }
+        check_cancel!(cancel, tx);
 
         let assignments = pixels
             .iter()
             .map(|p| p.src_y as usize * settings.sidelen as usize + p.src_x as usize)
             .collect::<Vec<_>>();
-        //debug_print(format!("max_dist = {max_dist}, swaps made = {swaps_made}"));
+
         if max_dist < 4 && swaps_made < 10 {
-            //let dir_name = util::save_result(target, base_name, source, assignments, img)?;
             tx.send(ProgressMsg::Done(Preset {
                 inner: UnprocessedPreset {
                     name: unprocessed.name,
@@ -452,7 +416,7 @@ pub fn process_genetic<S: ProgressSink>(
                         .flat_map(|(r, g, b)| [*r, *g, *b])
                         .collect(),
                 },
-                assignments: assignments.clone(),
+                assignments,
             }));
             return Ok(());
         }
@@ -470,16 +434,12 @@ pub fn process_genetic<S: ProgressSink>(
     }
 }
 
-// fn serialize_assignments(assignments: Vec<usize>) -> String {
-//     format!(
-//         "[{}]",
-//         assignments
-//             .iter()
-//             .map(|a| a.to_string())
-//             .collect::<Vec<_>>()
-//             .join(",")
-//     )
-// }
+fn source_position(index: usize, side: u32) -> (u16, u16) {
+    // At 512² only the individual coordinates fit in u16.
+    let side = side as usize;
+    ((index % side) as u16, (index / side) as u16)
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 pub fn process<S: ProgressSink>(
     unprocessed: UnprocessedPreset,
@@ -487,9 +447,32 @@ pub fn process<S: ProgressSink>(
     tx: &mut S,
     cancel: Arc<AtomicBool>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    check_cancel!(cancel, tx);
     match settings.algorithm {
         Algorithm::Optimal => process_optimal(unprocessed, settings, tx, cancel),
-        Algorithm::Genetic => process_genetic(unprocessed, settings, tx, cancel),
+        Algorithm::Genetic | Algorithm::Draft => process_genetic(unprocessed, settings, tx, cancel),
+        Algorithm::GpuFast | Algorithm::GpuQuality => {
+            // Some graphics backends surface initialization or device errors as panics.
+            // Keep the CPU input intact until the compute job has succeeded.
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                gpu::solve(
+                    &unprocessed,
+                    &settings,
+                    tx,
+                    &cancel,
+                    settings.algorithm == Algorithm::GpuQuality,
+                )
+            }))
+            .unwrap_or_else(|_| Err("GPU initialization or computation failed".into()));
+            if let Err(reason) = result {
+                check_cancel!(cancel, tx);
+                log::warn!("Falling back to CPU Fast: {reason}");
+                tx.send(ProgressMsg::Fallback(reason));
+                tx.send(ProgressMsg::Progress(0.0));
+                return process_genetic(unprocessed, settings, tx, cancel);
+            }
+            Ok(())
+        }
     }
 }
 
@@ -501,6 +484,117 @@ pub fn process<S: ProgressSink>(
 ) -> Result<(), Box<dyn std::error::Error>> {
     match settings.algorithm {
         Algorithm::Optimal => process_optimal(unprocessed, settings, tx),
-        Algorithm::Genetic => process_genetic(unprocessed, settings, tx),
+        Algorithm::Genetic | Algorithm::Draft => process_genetic(unprocessed, settings, tx),
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+
+    fn fixture(side: u32, algorithm: Algorithm) -> (UnprocessedPreset, GenerationSettings) {
+        let image = image::RgbImage::from_fn(side, side, |x, y| {
+            image::Rgb([x as u8, y as u8, (x ^ y) as u8])
+        });
+        let mut settings = GenerationSettings::default(uuid::Uuid::nil(), "test".into());
+        settings.algorithm = algorithm;
+        settings.sidelen = side;
+        settings.proximity_importance = 0;
+        settings.set_raw_target(image::imageops::rotate180(&image));
+        (
+            UnprocessedPreset {
+                name: "fixture".into(),
+                width: side,
+                height: side,
+                source_img: image.into_raw(),
+            },
+            settings,
+        )
+    }
+
+    #[test]
+    fn large_grid_indices_round_trip() {
+        for side in [257, 511, 512] {
+            for i in [0, 65535, 65536, side * side - 1] {
+                let (x, y) = source_position(i as usize, side);
+                assert_eq!(y as u32 * side + x as u32, i);
+            }
+        }
+    }
+
+    #[test]
+    fn optimal_recovers_a_zero_cost_permutation() {
+        let (src, settings) = fixture(7, Algorithm::Optimal);
+        let mut done = None;
+        process(
+            src,
+            settings,
+            &mut |m| {
+                if let ProgressMsg::Done(p) = m {
+                    done = Some(p)
+                }
+            },
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+        assert_eq!(done.unwrap().assignments, (0..49).rev().collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn unsupported_gpu_input_falls_back_to_original_cpu_fast() {
+        // A side below the compute kernel's limits triggers the real recovery path
+        // without changing hardware or requiring a GPU on CI.
+        let mut reference = None;
+        for mode in [
+            Algorithm::Genetic,
+            Algorithm::GpuFast,
+            Algorithm::GpuQuality,
+        ] {
+            let (src, settings) = fixture(8, mode);
+            let mut messages = Vec::new();
+            process(
+                src,
+                settings,
+                &mut |m| messages.push(m),
+                Arc::new(AtomicBool::new(false)),
+            )
+            .unwrap();
+            assert_eq!(
+                matches!(messages.first(), Some(ProgressMsg::Fallback(_))),
+                mode != Algorithm::Genetic
+            );
+            let Some(ProgressMsg::Done(p)) = messages.pop() else {
+                panic!("missing output")
+            };
+            assert!(p.is_valid());
+            if let Some(expected) = &reference {
+                assert_eq!(expected, &p.assignments);
+            } else {
+                reference = Some(p.assignments);
+            }
+        }
+    }
+
+    #[test]
+    fn cpu_modes_cancel_after_first_progress_without_completing() {
+        for mode in [Algorithm::Optimal, Algorithm::Draft, Algorithm::Genetic] {
+            let (src, settings) = fixture(32, mode);
+            let flag = Arc::new(AtomicBool::new(false));
+            let mut cancelled = false;
+            process(
+                src,
+                settings,
+                &mut |m| match m {
+                    ProgressMsg::Progress(_) => flag.store(true, Ordering::Relaxed),
+                    ProgressMsg::Cancelled => cancelled = true,
+                    ProgressMsg::Done(_) => panic!("cancelled job completed"),
+                    _ => (),
+                },
+                flag.clone(),
+            )
+            .unwrap();
+            assert!(cancelled);
+        }
     }
 }

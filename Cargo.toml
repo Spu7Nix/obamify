@@ -3,7 +3,7 @@ name = "obamify"
 version = "0.3.0"
 authors = ["Spu7Nix"]
 edition = "2024"
-include = ["LICENSE-MIT", "**/*.rs", "Cargo.toml"]
+include = ["LICENSE", "src/**", "assets/**", "presets/**", "Cargo.toml", "README.md"]
 rust-version = "1.85"
 
 [package.metadata.docs.rs]
@@ -27,8 +27,6 @@ wgpu = { version = "25.0", default-features = false, features = ["wgsl"] }
 bytemuck = { version = "1.16", features = ["derive"] }
 image = { version = "0.25.6", features = ["serde"] }
 
-palette = "0.7.6"
-pathfinding = "4.13.0"
 indexmap = "2.11.0"
 
 frand = "0.10.1"
@@ -37,7 +35,6 @@ uuid = { version = "1.18.1", features = ["v4", "js", "serde"] }
 rfd = "0.15.4"
 
 gif = "0.13.3"
-futures-intrusive = "0.5.0"
 pollster = "0.4.0"
 color_quant = "1.1.0"
 opener = {version = "0.8.3", features = ["reveal"]}
@@ -55,9 +52,7 @@ web-sys = { version = "0.3.70", features = [
   "DedicatedWorkerGlobalScope", "Worker", "WorkerOptions", "WorkerType", "MessageEvent", "ErrorEvent",
   "HtmlScriptElement", "HtmlCollection", "Element", "NodeList", "Blob", "BlobPropertyBag", "Url", "Window", "Document",
 ] }             # to access the DOM (to hide the loading text)
-# gloo = { version = "0.11.0", features = ["futures"] }
 serde-wasm-bindgen = "0.6"
-futures = "0.3.31"
 wasm-bindgen = "0.2"
 console_error_panic_hook = "0.1.7"
 
