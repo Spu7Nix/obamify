@@ -116,10 +116,39 @@ impl CropScale {
     }
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Algorithm {
+    #[cfg(not(target_arch = "wasm32"))]
+    GpuFast,
+    #[cfg(not(target_arch = "wasm32"))]
+    GpuQuality,
+    Draft,
     Optimal,
     Genetic,
+}
+
+impl Algorithm {
+    pub fn label(self) -> &'static str {
+        match self {
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::GpuFast => "GPU Fast",
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::GpuQuality => "GPU High Quality",
+            Self::Draft => "CPU Draft",
+            Self::Genetic => "CPU Fast",
+            Self::Optimal => "CPU Optimal",
+        }
+    }
+
+    pub const MODES: &'static [Self] = &[
+        #[cfg(not(target_arch = "wasm32"))]
+        Self::GpuFast,
+        #[cfg(not(target_arch = "wasm32"))]
+        Self::GpuQuality,
+        Self::Genetic,
+        Self::Draft,
+        Self::Optimal,
+    ];
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -191,7 +220,7 @@ impl GenerationSettings {
             let potential_version = &self.name[v_pos + 2..];
             if let Ok(version) = potential_version.parse::<u32>() {
                 let base_name = &self.name[..v_pos];
-                format!("{} v{}", base_name, version + 1)
+                format!("{} v{}", base_name, version.saturating_add(1))
             } else {
                 format!("{} v2", self.name)
             }
